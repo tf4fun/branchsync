@@ -186,7 +186,7 @@ impl Domain for Reader {
         let chunk = if w.kind == "read" { 512 } else { 16 };
         loop {
             sleep(Duration::from_millis(30)).await;
-            let (part, tail) = rest.split_at(rest.floor_char_boundary(chunk));
+            let mut cut = chunk.min(rest.len()); while cut > 0 && !rest.is_char_boundary(cut) { cut -= 1; } let (part, tail) = rest.split_at(cut);
             let more = server.update(|d, t, _| {
                 if !current(t) {
                     return false;

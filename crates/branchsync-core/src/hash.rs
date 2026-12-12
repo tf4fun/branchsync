@@ -36,12 +36,23 @@ pub fn jcs(v: &Value) -> String {
     }
 }
 
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 pub fn segments(mut text: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if text.is_empty() {
             return None;
         }
-        let (part, rest) = text.split_at(text.floor_char_boundary(L));
+        let (part, rest) = text.split_at(floor_char_boundary(text, L));
         text = rest;
         Some(part)
     })
@@ -99,7 +110,7 @@ impl TextChain {
             return;
         }
         if let Some((start, _, _)) = self.segment(self.segment_count().saturating_sub(1))
-            && text[start..].floor_char_boundary(L) + start > length
+            && floor_char_boundary(&text[start..], L) + start > length
         {
             self.ends.pop();
             self.buckets.truncate(start.div_ceil(L));

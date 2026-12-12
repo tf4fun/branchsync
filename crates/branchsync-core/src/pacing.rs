@@ -36,9 +36,15 @@ impl Pacer {
         self.pending.values().map(|&(_, due)| due).min()
     }
     pub fn due(&mut self, now: Instant) -> Vec<String> {
-        self.pending
-            .extract_if(.., |_, (_, due)| *due <= now)
-            .map(|(p, _)| p)
-            .collect()
+        let ready: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, (_, due))| *due <= now)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in &ready {
+            self.pending.remove(p);
+        }
+        ready
     }
 }
