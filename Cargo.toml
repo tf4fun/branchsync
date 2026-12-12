@@ -6,6 +6,8 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/tf4fun/branchsync"
 
 [workspace.dependencies]
 branchsync-core = { path = "crates/branchsync-core" }

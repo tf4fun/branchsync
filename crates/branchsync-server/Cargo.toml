@@ -2,6 +2,8 @@
 name = "branchsync-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 branchsync-core.workspace = true

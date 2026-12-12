@@ -2,7 +2,16 @@
   "name": "@branchsync/client",
   "version": "1.0.0",
   "type": "module",
-  "imports": { "#client/*": "./src/*.ts" },
+  "imports": {
+    "#client/*": {
+      "types": "./dist/*.d.ts",
+      "default": "./src/*.ts"
+    }
+  },
   "exports": "./src/index.ts",
-  "scripts": { "test": "node --test" }
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/tf4fun/branchsync"
 }

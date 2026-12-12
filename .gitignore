@@ -1,6 +1,6 @@
 target/
 node_modules/
-dist/
+/dist/
 c/build/
 c/host/verify
 *.o

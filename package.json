@@ -1,7 +1,24 @@
 {
   "name": "@branchsync/client",
   "version": "1.0.0",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/tf4fun/branchsync",
   "type": "module",
-  "files": ["packages/client/package.json", "packages/client/src"],
-  "exports": "./packages/client/src/index.ts"
+  "exports": {
+    ".": {
+      "types": "./packages/client/dist/index.d.ts",
+      "default": "./packages/client/dist/index.js"
+    }
+  },
+  "imports": {
+    "#client/*": {
+      "types": "./packages/client/dist/*.d.ts",
+      "default": "./packages/client/dist/*.js"
+    }
+  },
+  "files": [
+    "LICENSE",
+    "packages/client/dist",
+    "packages/client/package.json"
+  ]
 }
