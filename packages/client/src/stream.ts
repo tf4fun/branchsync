@@ -1,4 +1,4 @@
-import { type Event, type Query, params, valid } from "./wire.ts";
+import { type Event, type Query, params, valid } from "#client/wire";
 export class Overflow extends Error {
   event: Event;
   constructor(event: Event) {

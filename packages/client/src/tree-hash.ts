@@ -1,7 +1,8 @@
-import { type Shape, child, spec } from "./shape.ts";
-import { type Dict, type Json, uint, valid } from "./wire.ts";
-import { sha, b64, un64, jcs, utf8 } from "./digest.ts";
-import { mapText } from "./patch.ts";
+import { type Shape, child, spec } from "#client/shape";
+import { type Dict, type Json, uint, valid } from "#client/wire";
+import { sha, b64, un64, jcs, utf8 } from "#client/digest";
+import { mapText } from "#client/patch";
+import { isWellFormed } from "#client/unicode";
 export const L = 4096;
 function u64(n: number) {
   const a = new Uint8Array(8);
@@ -20,7 +21,7 @@ export function* segments(b: Uint8Array) {
 export async function textHash(v: Json) {
   const w = typeof v === "string" ? null : (v as Dict);
   const text = w ? w.text : v;
-  valid(typeof text === "string" && text.isWellFormed());
+  valid(typeof text === "string" && isWellFormed(text));
   const bytes = utf8.encode(text);
   let state: Uint8Array = w ? un64(w.before as string) : new Uint8Array(32);
   const length = w ? uint(w.length as number) : bytes.length;

@@ -6,12 +6,12 @@ import {
   type Query,
   uint,
   valid,
-} from "./wire.ts";
-import { type Shape, child, spec } from "./shape.ts";
-import { patch } from "./patch.ts";
-import { wireHash } from "./digest.ts";
-import { treeHash } from "./tree-hash.ts";
-import { stream, Overflow } from "./stream.ts";
+} from "#client/wire";
+import { type Shape, child, spec } from "#client/shape";
+import { patch } from "#client/patch";
+import { wireHash } from "#client/digest";
+import { treeHash } from "#client/tree-hash";
+import { stream, Overflow } from "#client/stream";
 
 function expand(shape: Shape, path: string, n: Node, old?: Json): Json {
   if ("same" in n) {

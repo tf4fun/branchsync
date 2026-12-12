@@ -1,7 +1,7 @@
-import { b64 } from "./digest.ts";
-import { request, urlPath } from "./read.ts";
-import type { Evidence, Outcome } from "./outcome.ts";
-import type { Dict } from "./wire.ts";
+import { b64 } from "#client/digest";
+import { request, urlPath } from "#client/read";
+import type { Evidence, Outcome } from "#client/outcome";
+import type { Dict } from "#client/wire";
 export function randomId() {
   return b64(crypto.getRandomValues(new Uint8Array(16)));
 }

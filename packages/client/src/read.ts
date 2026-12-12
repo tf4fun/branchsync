@@ -1,4 +1,4 @@
-import { type Change, type Check, type Query, params, valid } from "./wire.ts";
+import { type Change, type Check, type Query, params, valid } from "#client/wire";
 export async function request<T>(url: string, body?: unknown): Promise<T> {
   const r = await fetch(
     url,

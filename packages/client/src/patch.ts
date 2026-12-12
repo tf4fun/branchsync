@@ -1,9 +1,10 @@
-import { type Shape, textPositions, tokens } from "./shape.ts";
-import { utf8 } from "./digest.ts";
-import { type Json, type Dict, type Op, uint, valid } from "./wire.ts";
+import { type Shape, textPositions, tokens } from "#client/shape";
+import { utf8 } from "#client/digest";
+import { isWellFormed } from "#client/unicode";
+import { type Json, type Dict, type Op, uint, valid } from "#client/wire";
 export function trim(s: string, n: number) {
   const bytes = utf8.encode(s);
-  valid(s.isWellFormed() && uint(n) <= bytes.length);
+  valid(isWellFormed(s) && uint(n) <= bytes.length);
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
     bytes.subarray(n),
   );
@@ -68,7 +69,7 @@ export function patch(doc: Json, ops: Op[]) {
           valid(
             typeof v === "string" &&
               typeof op.text === "string" &&
-              op.text.isWellFormed(),
+              isWellFormed(op.text),
           );
           d[k] = v + op.text;
         } else {

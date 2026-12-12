@@ -1,4 +1,4 @@
-import { type Json, valid } from "./wire.ts";
+import { type Json, valid } from "#client/wire";
 export interface Spec {
   kind: "object" | "map" | "list" | "value";
   text?: string[];

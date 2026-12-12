@@ -1,4 +1,5 @@
-import { valid, type Json } from "./wire.ts";
+import { valid, type Json } from "#client/wire";
+import { isWellFormed } from "#client/unicode";
 export const utf8 = new TextEncoder();
 export function jcs(v: Json): string {
   if (Array.isArray(v)) return "[" + v.map(jcs).join(",") + "]";
@@ -12,7 +13,7 @@ export function jcs(v: Json): string {
       "}"
     );
   if (typeof v === "number") valid(Number.isFinite(v));
-  if (typeof v === "string") valid(v.isWellFormed());
+  if (typeof v === "string") valid(isWellFormed(v));
   return JSON.stringify(v);
 }
 export function b64(b: Uint8Array) {
