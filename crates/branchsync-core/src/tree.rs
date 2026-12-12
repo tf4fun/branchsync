@@ -23,6 +23,10 @@ pub trait DomainShape: Send + Sync + 'static {
 /// Explicit domain boundaries. Value leaves are shared, even for nested JSON.
 #[derive(Clone, Debug)]
 pub enum Spec {
+    /// reuse the node at this path from the staged tree.
+    Keep,
+    /// same length and prefix as the staged list.
+    Last(Box<Spec>),
     Value(Arc<Value>),
     Object {
         fields: Map<String, Value>,
@@ -45,8 +49,20 @@ pub struct Node {
     pub hash: Hash,
     kind: Kind,
     own: Arc<Value>,
-    children: BTreeMap<String, Arc<Node>>,
+    children: std::sync::OnceLock<BTreeMap<String, Arc<Node>>>,
+    streaming: Option<Box<Streaming>>,
     texts: BTreeMap<String, Arc<Text>>,
+}
+// split on the first tail edit. Neither the previous tail nor any
+// previous revision is retained. Only a full traversal needs a joined map.
+struct Prefix {
+    nodes: BTreeMap<String, Arc<Node>>,
+    digest: Sha256,
+}
+struct Streaming {
+    prefix: Arc<Prefix>,
+    key: String,
+    last: Arc<Node>,
 }
 struct Text {
     chain: TextChain,
@@ -129,7 +145,7 @@ impl Tree {
     pub fn get(&self, path: &str) -> Option<&Node> {
         tokens(path)?
             .iter()
-            .try_fold(&self.root, |node, k| node.children.get(k))
+            .try_fold(&self.root, |node, k| node.child(k))
             .map(Arc::as_ref)
     }
     pub fn segment(
@@ -159,7 +175,7 @@ impl Tree {
         let mut ptr = String::new();
         for k in tokens(path).ok_or(NotFound)? {
             if ptr.is_empty()
-                && let Some(next) = node.children.get(&k)
+                && let Some(next) = node.child(&k)
             {
                 node = next
             } else {
@@ -199,7 +215,25 @@ impl Node {
         &self.own
     }
     pub fn children(&self) -> &BTreeMap<String, Arc<Node>> {
-        &self.children
+        self.children.get_or_init(|| {
+            let stream = self.streaming.as_ref().unwrap();
+            let mut nodes = stream.prefix.nodes.clone();
+            nodes.insert(stream.key.clone(), stream.last.clone());
+            nodes
+        })
+    }
+    pub fn child(&self, key: &str) -> Option<&Arc<Node>> {
+        if let Some(stream) = &self.streaming {
+            if key == stream.key {
+                return Some(&stream.last);
+            }
+            return stream.prefix.nodes.get(key);
+        }
+        self.children().get(key)
+    }
+    pub fn shared_prefix<'a>(&'a self, old: &Self) -> Option<&'a str> {
+        let stream = self.streaming.as_ref()?;
+        Arc::ptr_eq(&stream.prefix, &old.streaming.as_ref()?.prefix).then_some(&stream.key)
     }
     pub fn text_chain(&self, pointer: &str) -> Option<&TextChain> {
         self.texts.get(pointer).map(|t| &t.chain)
@@ -212,6 +246,48 @@ impl Node {
         old: Option<&Arc<Node>>,
         now: u64,
     ) -> Arc<Self> {
+        if matches!(spec, Spec::Keep) {
+            return old.expect("retained path exists").clone();
+        }
+        if let Spec::Last(item) = spec {
+            let list = old.expect("retained list exists");
+            assert_eq!(list.kind, Kind::List);
+            let key = match &list.streaming {
+                Some(stream) => stream.key.clone(),
+                None => (list.children().len() - 1).to_string(),
+            };
+            let prev = list.child(&key).unwrap();
+            let last = Self::build_spec(shape, &child(path, &key), item, Some(prev), now);
+            if Arc::ptr_eq(prev, &last) {
+                return list.clone();
+            }
+            let prefix = match &list.streaming {
+                Some(stream) => stream.prefix.clone(),
+                None => {
+                    let mut nodes = list.children().clone();
+                    nodes.remove(&key);
+                    let mut digest = Sha256::new();
+                    digest.update(b"l");
+                    digest.update((list.children().len() as u64).to_be_bytes());
+                    for i in 0..nodes.len() {
+                        digest.update(nodes[&i.to_string()].hash);
+                    }
+                    Arc::new(Prefix { nodes, digest })
+                }
+            };
+            let mut digest = prefix.digest.clone();
+            digest.update(last.hash);
+            return Arc::new(Self {
+                rev: list.rev,
+                srev: now,
+                hash: digest.finalize().into(),
+                kind: Kind::List,
+                own: list.own.clone(),
+                children: Default::default(),
+                streaming: Some(Box::new(Streaming { prefix, key, last })),
+                texts: BTreeMap::new(),
+            });
+        }
         if let Spec::Value(value) = spec
             && let Some(node) = old.filter(|n| n.kind == Kind::Value && Arc::ptr_eq(&n.own, value))
         {
@@ -221,7 +297,7 @@ impl Node {
         let old = old.filter(|o| o.kind == kind);
         let mut children = BTreeMap::new();
         let mut add = |k: String, v: &Spec| {
-            let prev = old.and_then(|o| o.children.get(&k));
+            let prev = old.and_then(|o| o.child(&k));
             let node = Self::build_spec(shape, &child(path, &k), v, prev, now);
             children.insert(k, node);
         };
@@ -267,18 +343,18 @@ impl Node {
         match self.kind {
             Kind::Value => self.own.as_ref() == doc,
             Kind::List => doc.as_array().is_some_and(|items| {
-                items.len() == self.children.len()
+                items.len() == self.children().len()
                     && self
-                        .children
+                        .children()
                         .iter()
                         .all(|(i, n)| n.matches(&items[i.parse::<usize>().unwrap()]))
             }),
             Kind::Object | Kind::Map => doc.as_object().is_some_and(|fields| {
                 let own = self.own.as_object().unwrap();
-                fields.len() == own.len() + self.children.len()
+                fields.len() == own.len() + self.children().len()
                     && own.iter().all(|(k, v)| fields.get(k) == Some(v))
                     && self
-                        .children
+                        .children()
                         .iter()
                         .all(|(k, n)| fields.get(k).is_some_and(|v| n.matches(v)))
             }),
@@ -298,7 +374,7 @@ impl Node {
         let old = old.filter(|o| o.kind == kind);
         let mut children = BTreeMap::new();
         let mut add = |k: String, v: Value| {
-            let prev = old.and_then(|o| o.children.get(&k));
+            let prev = old.and_then(|o| o.child(&k));
             children.insert(
                 k.clone(),
                 Self::build(shape, &child(path, &k), v, prev, now),
@@ -342,7 +418,7 @@ impl Node {
     ) -> Arc<Self> {
         let same = old.filter(|o| Arc::ptr_eq(&o.own, &own) || o.own == own);
         let rev = same
-            .filter(|o| o.children.keys().eq(children.keys()))
+            .filter(|o| o.children().keys().eq(children.keys()))
             .map_or(now, |o| o.rev);
         let srev = children.values().fold(rev, |r, n| r.max(n.srev));
         if srev != now {
@@ -398,7 +474,8 @@ impl Node {
             hash: h.finalize().into(),
             kind,
             own,
-            children,
+            children: children.into(),
+            streaming: None,
             texts,
         })
     }
@@ -411,13 +488,13 @@ impl Node {
     pub fn document(&self, n: Option<usize>) -> Value {
         if self.kind == Kind::List {
             return Value::Array(
-                (0..self.children.len())
-                    .map(|i| self.children[&i.to_string()].document(n))
+                (0..self.children().len())
+                    .map(|i| self.children()[&i.to_string()].document(n))
                     .collect(),
             );
         }
         let mut doc = self.project(n);
-        for (k, c) in &self.children {
+        for (k, c) in self.children() {
             doc[k] = c.document(n)
         }
         doc
@@ -488,8 +565,8 @@ impl Node {
             }
             *before = after.clone();
         }
-        for (k, v) in &self.children {
-            if let Some(o) = old.children.get(k) {
+        for (k, v) in self.children() {
+            if let Some(o) = old.children().get(k) {
                 v.window_ops(&child(path, k), o, size, prev, next, out)
             }
         }
@@ -507,9 +584,9 @@ impl Node {
         if Some(self.srev) <= base {
             return SNode::Same { same: true };
         }
-        let keys = || self.children.keys().cloned().collect();
+        let keys = || self.children().keys().cloned().collect();
         let c = self
-            .children
+            .children()
             .iter()
             .filter(|(_, v)| Some(v.srev) > base)
             .map(|(k, v)| (k.clone(), v.partial(base, n)))
@@ -523,7 +600,7 @@ impl Node {
                 c,
             },
             Kind::List => SNode::List {
-                l: self.children.len(),
+                l: self.children().len(),
                 c,
             },
         }
