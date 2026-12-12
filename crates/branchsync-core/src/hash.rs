@@ -47,11 +47,139 @@ pub fn segments(mut text: &str) -> impl Iterator<Item = &str> {
     })
 }
 pub fn chain(before: Hash, part: &str) -> Hash {
+    #[cfg(test)]
+    HASHED_BYTES.set(HASHED_BYTES.get() + part.len());
     Sha256::new()
         .chain_update(before)
         .chain_update(part)
         .finalize()
         .into()
+}
+#[cfg(test)]
+thread_local! { pub(crate) static HASHED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Segment boundaries and SHA-256 prefix states, without retaining the source text.
+#[derive(Clone, Debug, Default)]
+pub struct TextChain {
+    ends: Vec<(usize, Hash)>,
+    // Segment containing byte i*L. UTF-8 can shorten each full segment by up
+    // to three bytes, so division alone cannot locate a distant boundary.
+    buckets: Vec<usize>,
+}
+
+impl TextChain {
+    pub fn new(text: &str) -> Self {
+        let mut result = Self::default();
+        result.extend(text);
+        result
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.last().map_or(0, |e| e.0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn hash(&self) -> Hash {
+        text_hash(self.len(), self.ends.last().map_or([0; 32], |e| e.1), "")
+    }
+
+    /// Extend from the complete new text. Caller guarantees the old bytes
+    /// are unchanged; only the unfinished segment and suffix are read.
+    pub fn extend(&mut self, text: &str) {
+        let length = self.len();
+        assert!(text.len() >= length);
+        if text.len() == length {
+            return;
+        }
+        if let Some((start, _, _)) = self.segment(self.segment_count().saturating_sub(1))
+            && text[start..].floor_char_boundary(L) + start > length
+        {
+            self.ends.pop();
+            self.buckets.truncate(start.div_ceil(L));
+        }
+        let (mut offset, mut state) = self.ends.last().copied().unwrap_or_default();
+        for part in segments(&text[offset..]) {
+            offset += part.len();
+            state = chain(state, part);
+            self.buckets.resize(offset.div_ceil(L), self.ends.len());
+            self.ends.push((offset, state));
+        }
+    }
+
+    // Compare each byte at most once, stopping at the first changed segment.
+    pub(crate) fn common_segments(&self, old: &str, new: &str) -> usize {
+        assert_eq!(old.len(), self.len());
+        let mut start = 0;
+        for (i, &(end, _)) in self.ends.iter().enumerate() {
+            if new.as_bytes().get(start..end) != Some(&old.as_bytes()[start..end]) {
+                return i;
+            }
+            start = end;
+        }
+        self.segment_count()
+    }
+
+    pub(crate) fn truncate(&mut self, count: usize) {
+        self.ends.truncate(count);
+        self.buckets.truncate(self.len().div_ceil(L));
+    }
+
+    /// Update from an arbitrary edit, verifying the prefix before reusing it.
+    pub fn update(&mut self, old: &str, new: &str) {
+        self.truncate(self.common_segments(old, new));
+        self.extend(new);
+    }
+
+    /// (start, exclusive end, state before start).
+    pub fn segment(&self, index: usize) -> Option<(usize, usize, Hash)> {
+        let end = self.ends.get(index)?.0;
+        let (start, state) = index.checked_sub(1).map_or((0, [0; 32]), |i| self.ends[i]);
+        Some((start, end, state))
+    }
+
+    fn boundary(&self, byte: usize) -> (usize, Hash) {
+        if byte == self.len() {
+            return self.ends.last().copied().unwrap_or_default();
+        }
+        let mut i = self.buckets[byte / L];
+        // At most two boundaries in a bucket (non-final segments >= L-3).
+        while self.ends[i].0 <= byte {
+            i += 1;
+        }
+        i.checked_sub(1).map_or((0, [0; 32]), |j| self.ends[j])
+    }
+
+    pub fn before(&self, offset: usize) -> Option<Hash> {
+        if offset > self.len() {
+            return None;
+        }
+        let (start, state) = self.boundary(offset);
+        (start == offset).then_some(state)
+    }
+
+    pub fn window_offset(&self, bytes: usize) -> usize {
+        assert!(bytes > 0);
+        self.boundary(self.len().saturating_sub(bytes)).0
+    }
+
+    /// Project the indexed text, copying only the requested tail.
+    pub fn window(&self, text: &str, bytes: usize) -> Window {
+        assert_eq!(text.len(), self.len());
+        let offset = self.window_offset(bytes);
+        Window {
+            before: B64.encode(self.before(offset).unwrap()),
+            offset,
+            length: self.len(),
+            text: text[offset..].into(),
+        }
+    }
 }
 pub fn text_hash(length: usize, before: Hash, text: &str) -> Hash {
     let last = segments(text).fold(before, chain);

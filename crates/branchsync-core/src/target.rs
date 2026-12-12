@@ -83,30 +83,93 @@ pub struct Query {
     pub expect: String,
     pub at: u64,
 }
-/// `at` is the observed srev of W **or W/op**, not a CAS on the latest tree.
-pub fn outcome<'a>(instance: &str, target: Option<&'a Target>, id: &str, q: &Query) -> Outcome<'a> {
-    use Outcome::*;
+#[derive(Clone, Copy, Debug)]
+pub struct HeadRef<'a> {
+    pub id: &'a str,
+    pub held_since: u64,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct EntryRef<'a> {
+    pub id: &'a str,
+    pub after: Option<&'a str>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct QueryRef<'a> {
+    pub instance: &'a str,
+    pub expect: &'a str,
+    pub at: u64,
+}
+impl<'a> From<&'a Query> for QueryRef<'a> {
+    fn from(q: &'a Query) -> Self {
+        Self {
+            instance: &q.instance,
+            expect: &q.expect,
+            at: q.at,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeIndex {
+    Admitted { index: usize },
+    Open,
+    Superseded { by_index: usize },
+    Unknown { reason: &'static str },
+}
+
+/// Indices refer to iteration order. Only the ID chain matters, not entry
+/// revisions: `at` is the observed srev of W or W/op, not a CAS.
+pub fn resolve_outcome<'a, 'q>(
+    instance: &str,
+    head: Option<HeadRef<'_>>,
+    log: impl IntoIterator<Item = EntryRef<'a>>,
+    id: &str,
+    query: impl Into<QueryRef<'q>>,
+) -> OutcomeIndex {
+    use OutcomeIndex::*;
+    let q = query.into();
     if q.instance != instance {
         return Unknown {
             reason: "restarted",
         };
     }
-    let Some(t) = target.filter(|t| t.held_since <= q.at) else {
+    let Some(head) = head.filter(|t| t.held_since <= q.at) else {
         return Unknown { reason: "released" };
     };
-    if let Some(record) = t.ops.iter().find(|r| r.head.id == id) {
-        return Admitted { record };
+    let mut successor = None;
+    for (index, entry) in log.into_iter().enumerate() {
+        if entry.id == id {
+            return Admitted { index };
+        }
+        if successor.is_none() && entry.after == Some(q.expect) {
+            successor = Some(index);
+        }
     }
-    if t.head.id == q.expect {
-        return Open;
+    if head.id == q.expect {
+        Open
+    } else if let Some(by_index) = successor {
+        Superseded { by_index }
+    } else {
+        Unknown { reason: "expired" }
     }
-    if t.ops
-        .iter()
-        .any(|r| r.head.after.as_ref() == Some(&q.expect))
-    {
-        return Superseded;
+}
+
+pub fn outcome<'a>(instance: &str, target: Option<&'a Target>, id: &str, q: &Query) -> Outcome<'a> {
+    let head = target.map(|t| HeadRef {
+        id: &t.head.id,
+        held_since: t.held_since,
+    });
+    let log = target.into_iter().flat_map(|t| &t.ops).map(|r| EntryRef {
+        id: &r.head.id,
+        after: r.head.after.as_deref(),
+    });
+    match resolve_outcome(instance, head, log, id, q) {
+        OutcomeIndex::Admitted { index } => Outcome::Admitted {
+            record: &target.unwrap().ops[index],
+        },
+        OutcomeIndex::Open => Outcome::Open,
+        OutcomeIndex::Superseded { .. } => Outcome::Superseded,
+        OutcomeIndex::Unknown { reason } => Outcome::Unknown { reason },
     }
-    Unknown { reason: "expired" }
 }
 impl Targets {
     pub fn install(&mut self, path: &str, rev: u64) {

@@ -22,6 +22,36 @@ impl DomainShape for Shape {
     }
 }
 #[test]
+fn indexed_utf8_boundaries_match_streaming_windows() {
+    let mut text = String::new();
+    let mut index = TextChain::default();
+    for suffix in ["", &"x".repeat(L - 2), "🦀", &"你".repeat(9 * L), "abc"] {
+        text.push_str(suffix);
+        index.extend(&text);
+        assert_eq!(index.hash(), text_hash(text.len(), [0; 32], &text));
+        let mut end = 0;
+        let mut state = [0; 32];
+        for (i, s) in segments(&text).enumerate() {
+            assert_eq!(index.segment(i), Some((end, end + s.len(), state)));
+            assert_eq!(index.before(end), Some(state));
+            for bytes in [text.len() - end, text.len() - end + 1] {
+                assert_eq!(
+                    json!(index.window(&text, bytes)),
+                    json!(Window::new(&text, bytes))
+                );
+            }
+            end += s.len();
+            state = chain(state, s);
+        }
+        assert_eq!(index.before(end), Some(state));
+        assert_eq!(index.segment(index.segment_count()), None);
+    }
+    index.update(&text, "new");
+    assert_eq!(index.hash(), text_hash(3, [0; 32], "new"));
+    assert_eq!(index.before(1), None);
+}
+
+#[test]
 fn canonical_numbers_and_keys() {
     let input = json!({"😀":[-0.0,1e-7,1e-6,1e21,9007199254740993u64],"\u{ffff}":"\n"});
     assert_eq!(

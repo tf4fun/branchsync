@@ -1,7 +1,7 @@
 use crate::{wire::*, *};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -20,6 +20,19 @@ pub trait DomainShape: Send + Sync + 'static {
     }
 }
 
+/// Explicit domain boundaries. Value leaves are shared, even for nested JSON.
+#[derive(Clone, Debug)]
+pub enum Spec {
+    Value(Arc<Value>),
+    Object {
+        fields: Map<String, Value>,
+        children: BTreeMap<String, Spec>,
+    },
+    Map(BTreeMap<String, Spec>),
+    List(Vec<Spec>),
+}
+
+#[derive(Clone)]
 pub struct Tree {
     pub instance: String,
     pub rev: u64,
@@ -31,13 +44,68 @@ pub struct Node {
     pub srev: u64,
     pub hash: Hash,
     kind: Kind,
-    own: Value,
+    own: Arc<Value>,
     children: BTreeMap<String, Arc<Node>>,
+    texts: BTreeMap<String, Arc<Text>>,
+}
+struct Text {
+    chain: TextChain,
     // One stamp per current segment, without retaining historical text.
-    stamps: BTreeMap<String, Vec<u64>>,
+    stamps: Vec<u64>,
+}
+
+impl Text {
+    fn build(text: &str, old: Option<(&str, &Arc<Self>)>, now: u64) -> Arc<Self> {
+        let mut chain = TextChain::default();
+        let mut stamps = vec![];
+        if let Some((previous, cached)) = old {
+            let common = cached.chain.common_segments(previous, text);
+            if common == cached.chain.segment_count() {
+                if previous.len() == text.len() {
+                    return cached.clone();
+                }
+                // Only pure appends preserve segment freshness.
+                stamps.clone_from(&cached.stamps);
+            }
+            if common > 0 {
+                chain = cached.chain.clone();
+                chain.truncate(common);
+            }
+        }
+        let length = chain.len();
+        chain.extend(text);
+        // A short final segment may stay complete if the next scalar won't fit.
+        if let Some(last) = stamps.len().checked_sub(1)
+            && chain.segment(last).unwrap().1 != length
+        {
+            stamps.pop();
+        }
+        stamps.resize(chain.segment_count(), now);
+        Arc::new(Self { chain, stamps })
+    }
 }
 
 impl Tree {
+    pub fn from_spec(shape: impl DomainShape, spec: &Spec) -> Self {
+        Self {
+            instance: random_id(),
+            rev: 1,
+            root: Node::build_spec(&shape, "", spec, None, 1),
+            shape: Arc::new(shape),
+        }
+    }
+    /// Publish only on change. Clones of the tree retain their prior root.
+    pub fn commit_spec(&mut self, spec: &Spec) -> bool {
+        let rev = self.rev + 1;
+        assert!(rev <= MAX_REV);
+        let root = Node::build_spec(self.shape.as_ref(), "", spec, Some(&self.root), rev);
+        if root.srev != rev {
+            return false;
+        }
+        self.rev = rev;
+        self.root = root;
+        true
+    }
     pub fn new(shape: impl DomainShape, doc: Value) -> Self {
         Self {
             instance: random_id(),
@@ -71,6 +139,15 @@ impl Tree {
         instance: &str,
         at: u64,
     ) -> Result<Segment, SegmentError> {
+        self.read_segment(path, index, instance, at)
+    }
+    pub fn read_segment(
+        &self,
+        path: &str,
+        index: usize,
+        instance: &str,
+        at: u64,
+    ) -> Result<Segment, SegmentError> {
         use SegmentError::*;
         if instance != self.instance {
             return Err(Stale);
@@ -89,15 +166,15 @@ impl Tree {
                 ptr = child(&ptr, &k)
             }
         }
-        let stamps = node.stamps.get(&ptr).ok_or(NotFound)?;
-        if *stamps.get(index).ok_or(NotFound)? > at {
+        let cached = node.texts.get(&ptr).ok_or(NotFound)?;
+        if *cached.stamps.get(index).ok_or(NotFound)? > at {
             return Err(Stale);
         }
-        let mut parts = segments(node.own.pointer(&ptr).unwrap().as_str().unwrap());
-        let before = parts.by_ref().take(index).fold([0; 32], chain);
+        let text = node.own.pointer(&ptr).unwrap().as_str().unwrap();
+        let (start, end, before) = cached.chain.segment(index).unwrap();
         Ok(Segment {
             before: B64.encode(before),
-            segment: parts.next().unwrap().into(),
+            segment: text[start..end].into(),
         })
     }
 }
@@ -115,11 +192,80 @@ pub enum SegmentError {
 }
 
 impl Node {
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    pub fn own(&self) -> &Arc<Value> {
+        &self.own
+    }
+    pub fn children(&self) -> &BTreeMap<String, Arc<Node>> {
+        &self.children
+    }
+    pub fn text_chain(&self, pointer: &str) -> Option<&TextChain> {
+        self.texts.get(pointer).map(|t| &t.chain)
+    }
+
+    fn build_spec(
+        shape: &dyn DomainShape,
+        path: &str,
+        spec: &Spec,
+        old: Option<&Arc<Node>>,
+        now: u64,
+    ) -> Arc<Self> {
+        if let Spec::Value(value) = spec
+            && let Some(node) = old.filter(|n| n.kind == Kind::Value && Arc::ptr_eq(&n.own, value))
+        {
+            return node.clone();
+        }
+        let kind = shape.kind(path).expect("undeclared domain node");
+        let old = old.filter(|o| o.kind == kind);
+        let mut children = BTreeMap::new();
+        let mut add = |k: String, v: &Spec| {
+            let prev = old.and_then(|o| o.children.get(&k));
+            let node = Self::build_spec(shape, &child(path, &k), v, prev, now);
+            children.insert(k, node);
+        };
+        let own =
+            match (kind, spec) {
+                (Kind::Value, Spec::Value(value)) => value.clone(),
+                (Kind::List, Spec::List(items)) => {
+                    for (i, v) in items.iter().enumerate() {
+                        add(i.to_string(), v);
+                    }
+                    Arc::new(Value::Null)
+                }
+                (Kind::Map, Spec::Map(nodes))
+                | (
+                    Kind::Object,
+                    Spec::Object {
+                        children: nodes, ..
+                    },
+                ) => {
+                    for (k, v) in nodes {
+                        add(k.clone(), v);
+                    }
+                    if let Spec::Object { fields, .. } = spec {
+                        assert!(fields.keys().all(
+                            |k| !nodes.contains_key(k) && shape.kind(&child(path, k)).is_none()
+                        ));
+                        if let Some(n) = old.filter(|n| n.own.as_object() == Some(fields)) {
+                            n.own.clone()
+                        } else {
+                            Arc::new(Value::Object(fields.clone()))
+                        }
+                    } else {
+                        Arc::new(Value::Object(Map::new()))
+                    }
+                }
+                _ => panic!("spec does not match domain at {path}"),
+            };
+        Self::finish(shape, path, kind, own, children, old, now)
+    }
     // Compare the incoming projection in place, without reconstructing the old
     // document. Shape and text positions are deterministic for a path/value.
     fn matches(&self, doc: &Value) -> bool {
         match self.kind {
-            Kind::Value => &self.own == doc,
+            Kind::Value => self.own.as_ref() == doc,
             Kind::List => doc.as_array().is_some_and(|items| {
                 items.len() == self.children.len()
                     && self
@@ -182,41 +328,52 @@ impl Node {
                 }
             }
         }
-        let positions = shape.text_positions(path, &own);
-        let mut stamps = BTreeMap::new();
-        for ptr in &positions {
-            let text = own
-                .pointer(ptr)
-                .and_then(Value::as_str)
-                .expect("declared text");
-            let previous = old
-                .and_then(|o| Some((o.own.pointer(ptr)?.as_str()?, o.stamps.get(ptr)?)))
-                .filter(|(prev, _)| text.starts_with(prev));
-            let mut end = 0;
-            let versions = segments(text)
-                .enumerate()
-                .map(|(i, s)| {
-                    end += s.len();
-                    previous
-                        .filter(|(p, _)| end <= p.len())
-                        .map_or(now, |(_, versions)| versions[i])
-                })
-                .collect();
-            stamps.insert(ptr.clone(), versions);
-        }
-        let rev = old
-            .filter(|o| {
-                o.own == own
-                    && o.children.keys().eq(children.keys())
-                    && o.stamps.keys().eq(stamps.keys())
-            })
+        Self::finish(shape, path, kind, Arc::new(own), children, old, now)
+    }
+
+    fn finish(
+        shape: &dyn DomainShape,
+        path: &str,
+        kind: Kind,
+        own: Arc<Value>,
+        children: BTreeMap<String, Arc<Node>>,
+        old: Option<&Arc<Node>>,
+        now: u64,
+    ) -> Arc<Self> {
+        let same = old.filter(|o| Arc::ptr_eq(&o.own, &own) || o.own == own);
+        let rev = same
+            .filter(|o| o.children.keys().eq(children.keys()))
             .map_or(now, |o| o.rev);
         let srev = children.values().fold(rev, |r, n| r.max(n.srev));
+        if srev != now {
+            return old.unwrap().clone();
+        }
+        let texts = if let Some(node) = same {
+            node.texts.clone()
+        } else {
+            shape
+                .text_positions(path, &own)
+                .into_iter()
+                .map(|ptr| {
+                    let text = own
+                        .pointer(&ptr)
+                        .and_then(Value::as_str)
+                        .expect("declared text");
+                    let previous = old
+                        .and_then(|o| Some((o.own.pointer(&ptr)?.as_str()?, o.texts.get(&ptr)?)));
+                    (ptr, Text::build(text, previous, now))
+                })
+                .collect()
+        };
         let mut h = Sha256::new();
         match kind {
             Kind::Value | Kind::Object => {
                 h.update(if kind == Kind::Value { b"v" } else { b"o" });
-                h.update(jcs(&normalized(&own, &positions).unwrap()));
+                if texts.is_empty() {
+                    h.update(jcs(&own));
+                } else {
+                    h.update(jcs(&map_text(&own, "", &texts, None)));
+                }
             }
             Kind::Map => h.update(b"m"),
             Kind::List => {
@@ -242,18 +399,14 @@ impl Node {
             kind,
             own,
             children,
-            stamps,
+            texts,
         })
     }
     fn project(&self, n: Option<usize>) -> Value {
-        let mut own = self.own.clone();
-        if let Some(size) = n {
-            for ptr in self.stamps.keys() {
-                let slot = own.pointer_mut(ptr).unwrap();
-                *slot = json!(Window::new(slot.as_str().unwrap(), size));
-            }
+        if n.is_some() && !self.texts.is_empty() {
+            return map_text(&self.own, "", &self.texts, n);
         }
-        own
+        (*self.own).clone()
     }
     pub fn document(&self, n: Option<usize>) -> Value {
         if self.kind == Kind::List {
@@ -289,7 +442,10 @@ impl Node {
         next: &Value,
         out: &mut Vec<Op>,
     ) {
-        for ptr in self.stamps.keys().filter(|p| old.stamps.contains_key(*p)) {
+        if std::ptr::eq(self, old) {
+            return;
+        }
+        for ptr in self.texts.keys().filter(|p| old.texts.contains_key(*p)) {
             let p = format!("{path}{ptr}");
             let a = old.own.pointer(ptr).unwrap().as_str().unwrap();
             let b = self.own.pointer(ptr).unwrap().as_str().unwrap();
@@ -347,7 +503,7 @@ impl Node {
             node: self.partial(base, n),
         }
     }
-    fn partial(&self, base: Option<u64>, n: Option<usize>) -> SNode {
+    pub fn partial(&self, base: Option<u64>, n: Option<usize>) -> SNode {
         if Some(self.srev) <= base {
             return SNode::Same { same: true };
         }
@@ -371,5 +527,155 @@ impl Node {
                 c,
             },
         }
+    }
+}
+
+// Substitute before cloning, so neither hashes nor windows copy hidden prefixes.
+fn map_text(
+    value: &Value,
+    path: &str,
+    texts: &BTreeMap<String, Arc<Text>>,
+    window: Option<usize>,
+) -> Value {
+    if let Some(text) = texts.get(path) {
+        return match window {
+            Some(n) => json!(text.chain.window(value.as_str().unwrap(), n)),
+            None => Value::String(format!("#{}", B64.encode(text.chain.hash()))),
+        };
+    }
+    let copy = |k: &str, v: &Value| map_text(v, &child(path, k), texts, window);
+    match value {
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .enumerate()
+                .map(|(i, v)| copy(&i.to_string(), v))
+                .collect(),
+        ),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), copy(k, v))).collect()),
+        _ => value.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::HASHED_BYTES;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Shape(Arc<AtomicUsize>);
+    impl DomainShape for Shape {
+        fn id(&self) -> &str {
+            "incremental"
+        }
+        fn kind(&self, path: &str) -> Option<Kind> {
+            match path {
+                "" => Some(Kind::Object),
+                "/tick" => None,
+                "/entries" => Some(Kind::Map),
+                "/entries/a" => Some(Kind::List),
+                "/entries/a/0" => {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    Some(Kind::Value)
+                }
+                _ => None,
+            }
+        }
+        fn text_positions(&self, path: &str, _: &Value) -> Vec<String> {
+            if path == "/entries/a/0" {
+                vec!["/nested/0/a~1b".into()]
+            } else {
+                vec![]
+            }
+        }
+    }
+
+    fn spec(value: Arc<Value>, tick: usize) -> Spec {
+        Spec::Object {
+            fields: Map::from_iter([("tick".into(), json!(tick))]),
+            children: [(
+                "entries".into(),
+                Spec::Map([("a".into(), Spec::List(vec![Spec::Value(value)]))].into()),
+            )]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn shared_and_equal_leaves_skip_work() {
+        let visits = Arc::new(AtomicUsize::new(0));
+        let value = Arc::new(json!({"nested":[{"a/b":"x".repeat(L * 256)}]}));
+        let mut tree = Tree::from_spec(Shape(visits.clone()), &spec(value.clone(), 0));
+        let old = tree.clone();
+        visits.store(0, Ordering::Relaxed);
+        HASHED_BYTES.set(0);
+        assert!(tree.commit_spec(&spec(value.clone(), 1)));
+        assert_eq!(visits.load(Ordering::Relaxed), 0);
+        assert!(Arc::ptr_eq(tree.get("/entries/a/0").unwrap().own(), &value));
+        assert!(std::ptr::eq(
+            old.get("/entries").unwrap(),
+            tree.get("/entries").unwrap()
+        ));
+        let root = tree.root.clone();
+        assert!(!tree.commit_spec(&spec(Arc::new((*value).clone()), 1)));
+        assert!(Arc::ptr_eq(&root, &tree.root));
+        assert_eq!(tree.rev, 2);
+        let patch = json!(tree.root.partial(Some(1), Some(4)));
+        assert_eq!(patch["o"]["tick"], 1);
+        assert_eq!(patch["c"], json!({}));
+        assert_eq!(HASHED_BYTES.get(), 0);
+    }
+
+    #[test]
+    fn append_hashes_only_tail_and_reads_do_not_hash() {
+        let mut text = "a".repeat(256 * L - 1);
+        let leaf = |s: &str| Arc::new(json!({"nested":[{"a/b":s}]}));
+        let mut tree = Tree::from_spec(Shape(Default::default()), &spec(leaf(&text), 0));
+        let path = "/entries/a/0/nested/0/a~1b";
+        for i in 1..=16 {
+            text.push('你');
+            HASHED_BYTES.set(0);
+            assert!(tree.commit_spec(&spec(leaf(&text), 0)));
+            assert_eq!(HASHED_BYTES.get(), 3 * i);
+            let node = tree.get("/entries/a/0").unwrap();
+            let window = node.document(Some(1));
+            let part = tree
+                .read_segment(path, 256, &tree.instance, tree.rev)
+                .unwrap();
+            assert_eq!(window["nested"][0]["a/b"]["before"], part.before);
+            assert_eq!(part.segment, "你".repeat(i));
+            assert!(tree.read_segment(path, 255, &tree.instance, 1).is_ok());
+            assert_eq!(
+                tree.read_segment(path, 256, &tree.instance, tree.rev - 1)
+                    .unwrap_err(),
+                SegmentError::Stale
+            );
+            assert_eq!(HASHED_BYTES.get(), 3 * i);
+        }
+        let doc = tree.root.document(None);
+        assert_eq!(
+            tree.root.hash,
+            Tree::new(Shape(Default::default()), doc.clone()).root.hash
+        );
+        assert!(tree.commit(doc).is_none());
+        text.push('!');
+        HASHED_BYTES.set(0);
+        let next = tree
+            .commit(json!({"tick":0,"entries":{"a":[*leaf(&text)]}}))
+            .unwrap();
+        assert_eq!(HASHED_BYTES.get(), 49);
+        assert!(
+            next.read_segment(path, 256, &tree.instance, tree.rev)
+                .is_err()
+        );
+        text.pop();
+        text.pop();
+        text.push('好');
+        HASHED_BYTES.set(0);
+        assert!(tree.commit_spec(&spec(leaf(&text), 0)));
+        assert_eq!(HASHED_BYTES.get(), 48);
+        assert_eq!(
+            tree.read_segment(path, 255, &tree.instance, 1).unwrap_err(),
+            SegmentError::Stale
+        );
     }
 }

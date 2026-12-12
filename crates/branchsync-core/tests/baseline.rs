@@ -144,7 +144,9 @@ fn outcomes() {
         "../../../conformance/vectors/r4-baseline/protocol-r4-outcome-vectors.json"
     ))
     .unwrap();
-    for case in data["cases"].as_array().unwrap() {
+    let cases = data["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 20);
+    for case in cases {
         let t = &case["target"];
         let req = &case["request"];
         let head = |id: &Value, after: &Value| Head {
@@ -166,12 +168,46 @@ fn outcomes() {
                 })
                 .collect(),
         };
-        let result = outcome(
-            t["instance"].as_str().unwrap(),
-            Some(&target),
-            req["id"].as_str().unwrap(),
-            &serde_json::from_value(req.clone()).unwrap(),
+        let instance = t["instance"].as_str().unwrap();
+        let id = req["id"].as_str().unwrap();
+        let query: Query = serde_json::from_value(req.clone()).unwrap();
+        let result = outcome(instance, Some(&target), id, &query);
+        let log = t["ops"].as_array().unwrap();
+        let indexed = resolve_outcome(
+            instance,
+            Some(HeadRef {
+                id: t["op"].as_str().unwrap(),
+                held_since: target.held_since,
+            }),
+            log.iter().map(|x| EntryRef {
+                id: x["id"].as_str().unwrap(),
+                after: x["after"].as_str(),
+            }),
+            id,
+            QueryRef {
+                instance: &query.instance,
+                expect: &query.expect,
+                at: query.at,
+            },
         );
+        let expected = match result {
+            Outcome::Admitted { record } => OutcomeIndex::Admitted {
+                index: target
+                    .ops
+                    .iter()
+                    .position(|r| std::ptr::eq(r, record))
+                    .unwrap(),
+            },
+            Outcome::Open => OutcomeIndex::Open,
+            Outcome::Superseded => OutcomeIndex::Superseded {
+                by_index: log
+                    .iter()
+                    .position(|r| r["after"] == req["expect"])
+                    .unwrap(),
+            },
+            Outcome::Unknown { reason } => OutcomeIndex::Unknown { reason },
+        };
+        assert_eq!(indexed, expected, "{}", case["name"]);
         let mut got = json!(result);
         if let Outcome::Admitted { record } = result {
             got["record"] = json!(record.head.id)

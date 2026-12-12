@@ -38,6 +38,17 @@ base64url strings without padding.
   unchanged descendants; Merkle hashes use JCS and full chained text digests.
   A window of `N` bytes includes complete trailing segments, so can contain up
   to `N + 4095` bytes.
+- `Tree::from_spec` and `tree.commit_spec(&spec)` accept `Spec::Object`, `Map`,
+  `List` and shared `Value(Arc<Value>)` leaves. A changed commit returns `true`;
+  clone the tree first to keep an immutable prior root. Use `tree.get(path)`
+  for node-local `partial` snapshots and `document` views.
+- `TextChain` indexes UTF-8 segments and prefix hashes for constant-time
+  `window_offset`, `before` and `segment` lookups. Use `extend` with the full
+  text after a known append, or `update` for arbitrary edits. Trees cache this
+  index for windows and revision-checked `read_segment` calls.
+- `resolve_outcome` accepts a borrowed `HeadRef`, an iterator of `EntryRef`
+  and the request ID plus `QueryRef` (or `&Query`). `OutcomeIndex` points into
+  the original log in iteration order; `outcome` still returns borrowed records.
 - `Targets::admit` handles one target. `admit_with` takes an `AdmissionPlan`:
   the primary and extra `records` receive heads and 64-entry logs; `locks`
   can guard additional paths with optional expected IDs without recording.
