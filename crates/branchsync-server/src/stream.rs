@@ -65,113 +65,67 @@ fn frame(tree: &Tree, options: &Options, first: bool, body: Body<'_>) -> (Vec<u8
         true,
     )
 }
-fn changes(tree: &Tree, last: Option<&Tree>, paths: &[Selection]) -> Vec<Change> {
-    paths
-        .iter()
-        .filter_map(|s| {
-            let path = s.path.clone();
-            let current = tree.get(&path);
-            let Some(last) = last else {
-                return Some(match current {
-                    None => read::end(path, "absent"),
-                    Some(node) => Change::Snapshot {
-                        path,
-                        snapshot: s.snapshot(node),
-                    },
-                });
-            };
-            match (last.get(&path), current) {
-                (Some(_), None) => Some(read::end(path, "deleted")),
-                (None, Some(node)) => Some(Change::Snapshot {
-                    path,
-                    snapshot: node.snapshot(None, s.window),
-                }),
-                (Some(old), Some(node)) if old.srev != node.srev => {
-                    // A watch receiver may skip commits. A snapshot links the last sent
-                    // version to the real path version, even if it predates tree.rev.
-                    if last.rev + 1 != tree.rev {
-                        Some(Change::Snapshot {
-                            path,
-                            snapshot: node.snapshot(Some(old.srev), s.window),
-                        })
-                    } else {
-                        Some(Change::Delta {
-                            path,
-                            from: old.srev,
-                            ops: node.changes_from(old, s.window),
-                        })
-                    }
-                }
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-struct Cursor {
+struct Cursor<D: Domain> {
+    server: Server<D>,
     rx: watch::Receiver<Arc<Tree>>,
     options: Options,
-    last: Option<Arc<Tree>>,
-    deadline: Option<(Instant, Instant)>,
+    subscriber: Subscriber,
     heartbeat: Instant,
-    done: bool,
 }
-impl Cursor {
-    async fn next(&mut self) -> Option<Vec<u8>> {
-        let limits = &self.options.limits;
-        while !self.done {
-            if let Some(last) = &self.last {
-                let wake = self
-                    .deadline
-                    .map_or(self.heartbeat, |(a, b)| a.min(b).min(self.heartbeat));
-                tokio::select! {
-                    biased;
-                    _=sleep_until(wake)=>{
-                        if self.deadline.is_some_and(|(a,b)|a.min(b)<=Instant::now()){
-                            self.deadline=None;
-                            let check=checks(last,&self.options.paths);
-                            let (bytes,done)=frame(last,&self.options,false,Body::Check(&check));
-                            self.done=done;
-                            return Some(bytes)
-                        }
-                        self.heartbeat=Instant::now()+Duration::from_millis(limits.heartbeat_ms);
-                        return Some(b":keepalive\n\n".to_vec())
+impl<D: Domain> Drop for Cursor<D> {
+    fn drop(&mut self) {
+        self.server.follow(&self.options.paths, false);
+    }
+}
+impl<D: Domain> Cursor<D> {
+    async fn next(&mut self) -> Option<(Vec<u8>, bool)> {
+        loop {
+            if let Some(event) = self.subscriber.pop() {
+                return Some(frame(
+                    self.subscriber.tree(),
+                    &self.options,
+                    event.first,
+                    event.update.body(),
+                ));
+            }
+            let wake = self
+                .subscriber
+                .deadline()
+                .map(Instant::from_std)
+                .map_or(self.heartbeat, |d| d.min(self.heartbeat));
+            tokio::select! {
+                biased;
+                _ = sleep_until(wake) => {
+                    let now = Instant::now();
+                    self.subscriber.checkpoints(now.into_std());
+                    if now >= self.heartbeat {
+                        self.heartbeat = now + Duration::from_millis(self.options.limits.heartbeat_ms);
+                        return Some((b":keepalive\n\n".to_vec(), false));
                     }
-                    r=self.rx.changed()=>r.ok()?,
+                }
+                result = self.rx.changed() => {
+                    result.ok()?;
+                    let tree = self.rx.borrow_and_update().clone();
+                    self.subscriber.publish(tree, Instant::now().into_std());
                 }
             }
-            let tree = self.rx.borrow_and_update().clone();
-            let first = self.last.is_none();
-            let updates = changes(&tree, self.last.as_deref(), &self.options.paths);
-            if !first && updates.is_empty() {
-                self.last = Some(tree);
-                continue;
-            }
-            if updates.iter().any(|c| matches!(c, Change::Delta { .. })) {
-                let now = Instant::now();
-                let limit = self
-                    .deadline
-                    .map_or(now + Duration::from_millis(limits.check_ms), |(a, _)| a);
-                self.deadline = Some((limit, now + Duration::from_millis(limits.quiet_ms)));
-            }
-            let (bytes, done) = frame(&tree, &self.options, first, Body::Changes(&updates));
-            self.done = done;
-            if !done {
-                self.last = Some(tree)
-            }
-            return Some(bytes);
         }
-        None
     }
 }
 pub async fn open<D: Domain>(
     State(s): State<Server<D>>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Failure> {
-    let rx = s.feed.subscribe();
-    let tree = rx.borrow().clone();
-    let options =
-        parse(&tree, q.as_deref().unwrap_or_default(), None).ok_or_else(|| fail(Error::Invalid))?;
+    let policy = s.stream_policy;
+    let tree = s.current();
+    let options = parse(
+        &tree,
+        q.as_deref().unwrap_or_default(),
+        None,
+        policy.min_window,
+        policy.require_instance,
+    )
+    .ok_or_else(|| fail(Error::Invalid))?;
     // Reserve room for the worst-case first-frame overflow, including escaped schema ID.
     let limits = &options.limits;
     let hello = Hello {
@@ -193,17 +147,25 @@ pub async fn open<D: Domain>(
         return Err(fail(Error::Invalid));
     }
     let heartbeat = Instant::now() + Duration::from_millis(limits.heartbeat_ms);
+    let pacer = Pacer::new(
+        Duration::from_millis(limits.check_ms),
+        Duration::from_millis(limits.quiet_ms),
+    );
+    s.follow(&options.paths, true);
+    let mut rx = s.feed.subscribe();
+    let tree = rx.borrow_and_update().clone();
+    let subscriber = Subscriber::new(tree, options.paths.clone(), pacer, policy.queue_budget);
     let cursor = Cursor {
+        server: s,
         rx,
         options,
-        last: None,
-        deadline: None,
+        subscriber,
         heartbeat,
-        done: false,
     };
-    let frames = stream::unfold(cursor, |mut c| async move {
-        let bytes = c.next().await?;
-        Some((Ok::<_, Infallible>(bytes), c))
+    let frames = stream::unfold(Some(cursor), |cursor| async move {
+        let mut c = cursor?;
+        let (bytes, done) = c.next().await?;
+        Some((Ok::<_, Infallible>(bytes), (!done).then_some(c)))
     });
     Ok((
         [

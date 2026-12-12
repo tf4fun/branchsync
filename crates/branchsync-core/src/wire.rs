@@ -95,7 +95,7 @@ pub enum Change {
         end: End,
     },
 }
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Copy)]
 pub struct End {
     pub reason: &'static str,
     pub r#final: bool,

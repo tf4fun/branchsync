@@ -23,7 +23,7 @@ const hex = (b) => Buffer.from(b).toString("hex");
 function fixture(nodes, p, x) {
   const { kind = "value", value, rule } = x;
   const text = [];
-  nodes[p] = { kind, text };
+  nodes[p] = { kind, text, rule };
   if (kind === "list")
     return x.items.map((v, i) => fixture(nodes, child(p, String(i)), v));
   if (kind !== "value")
@@ -38,6 +38,11 @@ function fixture(nodes, p, x) {
     };
   if (rule === "terminal") text.push("/output");
   if (rule === "outputView") text.push("/text");
+  return value;
+}
+function positions(path, value) {
+  const { rule, text: fixed } = this.nodes[path];
+  const text = [];
   if (rule === "entry") {
     for (const [k, a] of [
       ["chunks", value.chunks],
@@ -47,8 +52,8 @@ function fixture(nodes, p, x) {
       a?.forEach((v, i) => {
         if (v.content?.type === "text") text.push(`/${k}/${i}/content/text`);
       });
-  }
-  return value;
+  } else return fixed;
+  return text;
 }
 for (const x of data.text)
   test("text " + x.name, async () => {
@@ -78,8 +83,47 @@ for (const x of [...data.nodes, ...data.values])
   test("Merkle " + x.name, async () => {
     const nodes = {},
       doc = fixture(nodes, "", x.node ?? x);
-    assert.equal(hex(await treeHash({ nodes }, "", doc)), x.hash);
+    const shape = { nodes, textPositions: positions };
+    assert.equal(hex(await treeHash(shape, "", doc)), x.hash);
   });
+test("dynamic entry positions follow full, windowed and patched chunks", async () => {
+  const path = "/entries/2";
+  const shape = {
+    nodes: { [path]: { kind: "value", rule: "entry", text: ["/wrong"] } },
+    textPositions: positions,
+  };
+  const prefix = "a".repeat(L);
+  const entry = (text) => ({
+    chunks: [
+      { content: { type: "image", text: "literal" } },
+      { content: { type: "text", text } },
+    ],
+  });
+  const v = entry({
+    offset: L,
+    length: L + 3,
+    text: "中",
+    before: b64(await sha(new Uint8Array(32), utf8.encode(prefix))),
+  });
+  const hash = wireHash(await treeHash(shape, path, entry(prefix + "中")));
+  const replica = new Replica(shape);
+  await replica.apply({
+    rev: 1,
+    changes: [{ path, snapshot: { at: 1, base: null, node: { v }, hash } }],
+  });
+  const ops = [
+    { op: "trim", path: "/chunks", count: 1 },
+    { op: "append", path: "/chunks/0/content/text/text", text: "!" },
+    { op: "set", path: "/chunks/0/content/text/length", value: L + 4 },
+  ];
+  await replica.apply({ rev: 2, changes: [{ path, from: 1, ops }] });
+  const full = entry(prefix + "中!");
+  full.chunks.shift();
+  const expected = wireHash(await treeHash(shape, path, full));
+  assert.equal(replica.paths.get(path).hash, expected);
+  await replica.apply({ rev: 2, check: [{ path, at: 2, hash: expected }] });
+  assert.equal(replica.paths.get(path).verifiedVersion, 2);
+});
 for (const x of outcomes.cases)
   test("outcome " + x.name, () =>
     assert.deepEqual(outcome(x.target, x.request), x.expected),

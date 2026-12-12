@@ -1,7 +1,7 @@
 import { type Shape, child, spec } from "./shape.ts";
 import { type Dict, type Json, uint, valid } from "./wire.ts";
 import { sha, b64, un64, jcs, utf8 } from "./digest.ts";
-import { get, patch } from "./patch.ts";
+import { mapText } from "./patch.ts";
 export const L = 4096;
 function u64(n: number) {
   const a = new Uint8Array(8);
@@ -62,9 +62,8 @@ export async function treeHash(
     }
   }
   if (node.kind === "map") return sha("m", ...entries);
-  for (const p of node.text ?? [])
-    own = patch(own, [
-      { op: "set", path: p, value: "#" + b64(await textHash(get(own, p))) },
-    ]);
+  own = await mapText(
+    shape, path, own, async (v) => "#" + b64(await textHash(v)),
+  );
   return sha(node.kind === "value" ? "v" : "o", jcs(own), ...entries);
 }

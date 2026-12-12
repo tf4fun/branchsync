@@ -155,7 +155,7 @@ fn d08_older_op_srev_is_a_lifecycle_witness() {
         .unwrap();
     let op_at = observed.get("/op").unwrap().srev;
     assert!(op_at < observed.root.srev);
-    t.admit("", &w, 3, || Ok(vec![]), || Ok(())).unwrap();
+    t.admit("", &w, 3).unwrap();
     for at in [op_at, observed.root.srev] {
         let q = Query {
             instance: observed.instance.clone(),
@@ -177,22 +177,30 @@ fn occupation_is_atomic_and_idempotent() {
     let a = request(&targets, "a");
     let b = request(&targets, "b");
     let c = request(&targets, "c");
-    let plan = || Ok(vec!["b".to_owned()]);
+    let plan = || {
+        Ok(AdmissionPlan {
+            records: ["b".to_owned()].into(),
+            ..Default::default()
+        })
+    };
     assert_eq!(
-        targets.admit("a", &a, 2, plan, || Err(Error::Invalid)),
+        targets.admit_with("a", &a, 2, plan, || Err(Error::Invalid)),
         Err(Error::Invalid)
     );
-    assert_eq!(targets.admit("a", &a, 2, plan, || Ok(())), Ok(true));
+    let token = targets
+        .admit_with("a", &a, 2, plan, || Ok(()))
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        targets.admit("a", &a, 3, || panic!(), || panic!()),
-        Ok(false)
+        targets.admit_with("a", &a, 3, || panic!(), || panic!()),
+        Ok(None)
     );
     assert_eq!(
-        targets.admit("c", &c, 3, plan, || panic!()),
+        targets.admit_with("c", &c, 3, plan, || panic!()),
         Err(Error::NotAllowed)
     );
     assert_eq!(targets.get("c").unwrap().head.id, c.expect);
-    targets.finish(&a.id, Status::Completed);
+    targets.finish(&token, Status::Completed);
     let second = &targets.get("b").unwrap().head;
     assert_eq!(second.status, Status::Completed);
     assert_eq!(second.after, Some(b.expect));
@@ -209,9 +217,8 @@ fn bounded_outcome_history_and_release() {
     };
     for i in 0..=K {
         let w = request(&t, "a");
-        t.admit("a", &w, 8 + i as u64, || Ok(vec![]), || Ok(()))
-            .unwrap();
-        t.finish(&w.id, Status::Completed);
+        let token = t.admit("a", &w, 8 + i as u64).unwrap().unwrap();
+        t.finish(&token, Status::Completed);
     }
     assert_eq!(t.get("a").unwrap().ops.len(), 64);
     assert!(matches!(
@@ -228,4 +235,109 @@ fn bounded_outcome_history_and_release() {
         outcome("i", t.get("a"), "x", &q),
         Outcome::Unknown { reason: "released" }
     ));
+}
+
+#[test]
+fn fork_then_delete_and_same_id_isolation() {
+    let mut t = Targets::default();
+    for p in ["global", "source", "other"] {
+        t.install(p, 1);
+    }
+    let global = request(&t, "global");
+    let mut fork = request(&t, "source");
+    fork.kind = "fork".into();
+    let guard = |expect: String| {
+        Ok(AdmissionPlan {
+            locks: [("global".into(), Some(expect))].into(),
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        t.admit_with("source", &fork, 2, || guard(random_id()), || panic!()),
+        Err(Error::Stale)
+    );
+    let lease = t
+        .admit_with(
+            "source",
+            &fork,
+            2,
+            || guard(global.expect.clone()),
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.admit("global", &global, 3), Err(Error::NotAllowed));
+    assert_eq!(t.get("global").unwrap().head.id, global.expect);
+    assert!(t.get("global").unwrap().ops.is_empty());
+    assert_eq!(t.get("source").unwrap().ops.len(), 1);
+    let mut other = request(&t, "other");
+    other.id.clone_from(&fork.id);
+    let independent = t.admit("other", &other, 3).unwrap().unwrap();
+    t.finish(&lease, Status::Completed);
+    assert_eq!(t.get("other").unwrap().head.status, Status::Running);
+    assert_eq!(t.get("source").unwrap().head.status, Status::Completed);
+    assert!(t.get("global").unwrap().ops.is_empty());
+    let mut delete = request(&t, "source");
+    delete.kind = "delete".into();
+    let both = t
+        .admit_with(
+            "source",
+            &delete,
+            4,
+            || {
+                Ok(AdmissionPlan {
+                    records: ["global".into()].into(),
+                    ..Default::default()
+                })
+            },
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    t.finish(&lease, Status::Failed);
+    for p in ["global", "source"] {
+        assert_eq!(t.token(p), Some(&both));
+        assert_eq!(t.get(p).unwrap().head.id, delete.id);
+    }
+    t.finish(&both, Status::Cancelled);
+    for p in ["global", "source"] {
+        let target = t.get(p).unwrap();
+        assert_eq!(target.head.status, Status::Cancelled);
+        assert_eq!(target.ops.back().unwrap().head.status, Status::Cancelled);
+    }
+    t.install("other", 5);
+    other.expect = request(&t, "other").expect;
+    let replacement = t.admit("other", &other, 6).unwrap().unwrap();
+    t.finish(&independent, Status::Failed);
+    assert_eq!(t.token("other"), Some(&replacement));
+}
+
+#[test]
+fn sparse_commit_shares_whole_subtrees_and_skips_shape_work() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Count(Arc<AtomicUsize>);
+    impl DomainShape for Count {
+        fn id(&self) -> &str {
+            "count"
+        }
+        fn kind(&self, path: &str) -> Option<Kind> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Shape.kind(path)
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut doc = json!({"items": (0..4096).collect::<Vec<_>>(), "tick": 1});
+    let first = Tree::new(Count(count.clone()), doc.clone());
+    count.store(0, Ordering::Relaxed);
+    doc["tick"] = json!(2);
+    let next = first.commit(doc.clone()).unwrap();
+    assert!(std::ptr::eq(
+        first.get("/items").unwrap(),
+        next.get("/items").unwrap()
+    ));
+    assert!(count.load(Ordering::Relaxed) <= 2);
+    assert_eq!(next.root.hash, Tree::new(Shape, doc).root.hash);
 }

@@ -2,6 +2,7 @@ use crate::{random_id, valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub const K: usize = 64;
 #[derive(Deserialize, Debug)]
@@ -39,7 +40,27 @@ pub struct Target {
     pub ops: VecDeque<Record>,
 }
 #[derive(Default)]
-pub struct Targets(BTreeMap<String, Target>);
+pub struct Targets {
+    targets: BTreeMap<String, Target>,
+    occupied: BTreeMap<String, AdmissionToken>,
+}
+
+/// The primary and all records are implicitly locked. Extra locks need not
+/// publish a head; an optional expectation guards each additional target.
+#[derive(Debug, Default)]
+pub struct AdmissionPlan {
+    pub locks: BTreeMap<String, Option<String>>,
+    pub records: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdmissionToken(Arc<AdmissionPlan>);
+
+impl PartialEq for AdmissionToken {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 #[derive(PartialEq, Debug)]
 pub enum Error {
     Invalid,
@@ -89,7 +110,8 @@ pub fn outcome<'a>(instance: &str, target: Option<&'a Target>, id: &str, q: &Que
 }
 impl Targets {
     pub fn install(&mut self, path: &str, rev: u64) {
-        self.0.insert(
+        self.release(path);
+        self.targets.insert(
             path.into(),
             Target {
                 held_since: rev,
@@ -104,50 +126,74 @@ impl Targets {
         );
     }
     pub fn release(&mut self, path: &str) {
-        self.0.remove(path);
+        self.occupied.remove(path);
+        self.targets.remove(path);
     }
     pub fn get(&self, path: &str) -> Option<&Target> {
-        self.0.get(path)
+        self.targets.get(path)
     }
-    /// The caller holds its projection lock throughout planning, validation and publication.
-    /// Returns false for a repeat: do not schedule another worker.
+    pub fn token(&self, path: &str) -> Option<&AdmissionToken> {
+        self.occupied.get(path)
+    }
     pub fn admit(
         &mut self,
         path: &str,
         w: &Write,
         rev: u64,
-        plan: impl FnOnce() -> Result<Vec<String>, Error>,
+    ) -> Result<Option<AdmissionToken>, Error> {
+        self.admit_with(path, w, rev, || Ok(AdmissionPlan::default()), || Ok(()))
+    }
+    /// The caller holds its projection lock throughout planning, validation and publication.
+    /// Returns None for a repeat: do not schedule another worker.
+    pub fn admit_with(
+        &mut self,
+        path: &str,
+        w: &Write,
+        rev: u64,
+        plan: impl FnOnce() -> Result<AdmissionPlan, Error>,
         validate: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<AdmissionToken>, Error> {
         if !valid_id(&w.id) || !valid_id(&w.expect) || w.kind.is_empty() {
             return Err(Error::Invalid);
         }
         let primary = self.get(path).ok_or(Error::Missing)?;
         if primary.head.id == w.id {
-            return Ok(false);
+            return Ok(None);
         }
         if primary.head.id != w.expect {
             return Err(Error::Stale);
         }
-        if primary.head.status == Status::Running {
+        if self.token(path).is_some() {
             return Err(Error::NotAllowed);
         }
-        let mut paths: BTreeSet<_> = plan()?.into_iter().collect();
-        paths.insert(path.to_owned());
-        for p in &paths {
+        let mut plan = plan()?;
+        plan.records.insert(path.into());
+        for p in &plan.records {
+            plan.locks.entry(p.clone()).or_default();
+        }
+        for (p, expect) in &plan.locks {
             let t = self.get(p).ok_or(Error::Missing)?;
-            if t.head.status == Status::Running
-                || t.head.id == w.id
-                || t.ops
-                    .iter()
-                    .any(|r| r.head.id == w.id || r.head.after.as_ref() == Some(&w.id))
+            if expect.as_ref().is_some_and(|id| *id != t.head.id) {
+                return Err(Error::Stale);
+            }
+            if self.token(p).is_some()
+                || t.head.status == Status::Running
+                || plan.records.contains(p)
+                    && (t.head.id == w.id
+                        || t.ops
+                            .iter()
+                            .any(|r| r.head.id == w.id || r.head.after.as_ref() == Some(&w.id)))
             {
                 return Err(Error::NotAllowed);
             }
         }
         validate()?;
-        for p in paths {
-            let t = self.0.get_mut(&p).unwrap();
+        let token = AdmissionToken(Arc::new(plan));
+        for p in token.0.locks.keys() {
+            self.occupied.insert(p.clone(), token.clone());
+        }
+        for p in &token.0.records {
+            let t = self.targets.get_mut(p).unwrap();
             t.head = Head {
                 id: w.id.clone(),
                 after: Some(t.head.id.clone()),
@@ -162,14 +208,19 @@ impl Targets {
                 rev,
             });
         }
-        Ok(true)
+        Ok(Some(token))
     }
-    pub fn finish(&mut self, id: &str, status: Status) {
-        for t in self
-            .0
-            .values_mut()
-            .filter(|t| t.head.id == id && t.head.status == Status::Running)
-        {
+    pub fn finish(&mut self, token: &AdmissionToken, status: Status) {
+        assert_ne!(status, Status::Running);
+        for p in token.0.locks.keys() {
+            if self.token(p) != Some(token) {
+                continue;
+            }
+            self.occupied.remove(p);
+            if !token.0.records.contains(p) {
+                continue;
+            }
+            let t = self.targets.get_mut(p).unwrap();
             t.head.status = status;
             t.ops.back_mut().unwrap().head.status = status;
         }

@@ -4,14 +4,123 @@ use axum::{
     http::Request,
     response::Response,
 };
+use branchsync_core::{AdmissionToken, DomainShape, Error, Kind, Targets, Tree, Write};
 use branchsync_core::{Op, apply, random_id};
 use branchsync_demo::reader;
+use branchsync_server::{Domain, ReadPolicy, Server, StreamPolicy};
 use futures::StreamExt;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 const OPS: &str = "/targets/books/B/ops";
 const LATEST: &str = "/views/B/latest";
+
+struct Lazy(Arc<Mutex<Vec<String>>>);
+struct LazyShape;
+impl DomainShape for LazyShape {
+    fn id(&self) -> &str {
+        "lazy"
+    }
+    fn kind(&self, p: &str) -> Option<Kind> {
+        Some(if p.is_empty() { Kind::Map } else { Kind::Value })
+    }
+}
+impl Domain for Lazy {
+    type Shape = LazyShape;
+    fn shape(&self) -> LazyShape {
+        LazyShape
+    }
+    fn project(&self, _: &Targets) -> Value {
+        let mut value = json!({});
+        for event in self.0.lock().unwrap().iter() {
+            value[&event[2..]] = json!(event.starts_with('+'));
+        }
+        value
+    }
+    fn on_follow(&self, p: &str) {
+        self.0.lock().unwrap().push(format!("+{p}"));
+    }
+    fn on_unfollow(&self, p: &str) {
+        self.0.lock().unwrap().push(format!("-{p}"));
+    }
+    fn validate(&self, _: &str, _: &Write, _: &Tree) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+    async fn run(_: Server<Self>, _: String, _: Write, _: AdmissionToken) {
+        unreachable!()
+    }
+    fn action(&mut self, _: &mut Targets, _: &str, _: &str, _: Value) -> Result<(), Error> {
+        Err(Error::NotAllowed)
+    }
+}
+
+#[tokio::test]
+async fn lazy_subscription_counts_and_body_drop() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let server = Server::new(Lazy(log.clone()), Targets::default());
+    let app = server.clone().router();
+    assert_eq!(
+        call(&app, "/stream?follow=/a&maxEvent=1", None)
+            .await
+            .status(),
+        400
+    );
+    let mut first = stream(&app, "follow=/a&follow=/b").await;
+    let second = stream(&app, "follow=/a").await;
+    assert_eq!(
+        frame(&mut first).await.1["changes"][0]["snapshot"]["node"]["v"],
+        true
+    );
+    assert_eq!(*log.lock().unwrap(), ["+/a", "+/b"]);
+    drop(first);
+    assert_eq!(*log.lock().unwrap(), ["+/a", "+/b", "-/b"]);
+    drop(second); // unpolled response body
+    assert_eq!(*log.lock().unwrap(), ["+/a", "+/b", "-/b", "-/a"]);
+    assert_eq!(
+        server.current().root.document(None),
+        json!({"a":false,"b":false})
+    );
+}
+
+#[tokio::test]
+async fn policies_negotiate_reads_streams_and_segments_independently() {
+    let server = reader()
+        .with_stream_policy(StreamPolicy {
+            min_window: 4096,
+            require_instance: false,
+            queue_budget: 0,
+        })
+        .with_read_policy(ReadPolicy {
+            min_window: 4096,
+            require_instance: false,
+            segments: true,
+            nodes: false,
+        });
+    let app = server.clone().router();
+    for p in [
+        "/stream?follow=/books&window=/books:1",
+        "/read?follow=/books&window=/books:1",
+    ] {
+        assert_eq!(call(&app, p, None).await.status(), 400);
+    }
+    let mut s = stream(&app, "follow=/books&window=/books:4096&have=/books:1").await;
+    assert_eq!(frame(&mut s).await.1["changes"][0]["snapshot"]["base"], 1);
+    assert_eq!(
+        get(&app, "/read?follow=/books&have=/books:1").await["results"][0]["snapshot"]["base"],
+        1
+    );
+    assert_eq!(call(&app, "/nodes/books", None).await.status(), 404);
+    let segment = "/nodes/books/B/chapters/0/body/segments/0?at=1";
+    assert_eq!(call(&app, segment, None).await.status(), 200);
+    let disabled = server
+        .with_read_policy(ReadPolicy {
+            segments: false,
+            ..Default::default()
+        })
+        .router();
+    assert_eq!(call(&disabled, segment, None).await.status(), 404);
+}
 async fn call(app: &Router, path: &str, body: Option<Value>) -> Response {
     let req = Request::builder().uri(format!("/bs/v1{path}"));
     let req = match body {

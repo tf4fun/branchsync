@@ -34,14 +34,27 @@ base64url strings without padding.
 ## Architecture
 
 - `branchsync-core`: `DomainShape` maps JSON Pointers to node kinds and text
-  positions. `Tree::commit` builds one immutable revision. Snapshots prune
+  positions. `Tree::commit` shares unchanged subtrees via `Arc`. Snapshots prune
   unchanged descendants; Merkle hashes use JCS and full chained text digests.
   A window of `N` bytes includes complete trailing segments, so can contain up
-  to `N + 4095` bytes. `Targets` handles admission and retains 64 records per target.
+  to `N + 4095` bytes.
+- `Targets::admit` handles one target. `admit_with` takes an `AdmissionPlan`:
+  the primary and extra `records` receive heads and 64-entry logs; `locks`
+  can guard additional paths with optional expected IDs without recording.
+  Pass the resulting `AdmissionToken` to `finish` to release just that admission.
+- Core `Subscriber` and `Pacer` run without an HTTP runtime. Publish immutable
+  trees, service `deadline()` with `checkpoints`, and `pop` deliveries in order.
+  Each path has its own window and checkpoint schedule. Skipped revisions and
+  over-budget queues recover by snapshot; coalescing preserves pending ends.
 - `branchsync-server`: implement `Domain` and mount `Server::router()` (default
   `/bs/v1`) or `Server::at(prefix)`. Projection, validation and admission share
-  one critical section. Workers publish via `Server::update`. Slow subscribers
-  recover with snapshots from the last sent versions. `maxEvent` counts the
+  one critical section. Workers publish via `Server::update`. `Domain::on_follow`
+  and `on_unfollow` run under that lock on the first and last stream for each
+  path, including disconnects. The server reprojects after these hooks.
+  `with_stream_policy(StreamPolicy)` and `with_read_policy(ReadPolicy)` set
+  `min_window` (default 1) and `require_instance` (default true for `have`
+  and segments), plus stream queue budget or individual node/segment routes.
+  `maxEvent` counts the
   entire SSE frame; overflow ends the stream without advancing the replica.
 - `branchsync-demo`: [Reader shape](examples/reader/shape.json). `read` and
   `summarize` stream the current or specified zero-based `chapter`. `advance`
@@ -78,6 +91,11 @@ for await (const event of replica.follow(base, {
   console.log(event.rev, held?.appliedVersion, held?.verifiedVersion, held?.doc);
 }
 ```
+
+For content-dependent text, implement `Shape.textPositions(path, value)` to
+return relative JSON Pointers into the node's own fields, e.g.
+`/chunks/2/content/text`. Enumerate the same locations for strings and
+windows. Without the callback, hashing uses the static `spec.text` list.
 
 `strict` (default) installs events atomically. `stream` invalidates a damaged
 path and can display applied text before verification. Treat a delta as

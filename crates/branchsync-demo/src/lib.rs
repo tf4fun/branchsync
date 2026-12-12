@@ -147,14 +147,11 @@ impl Domain for Reader {
             self.latest.clear();
         }
     }
-    async fn run(server: Server<Self>, path: String, w: Write) {
+    async fn run(server: Server<Self>, path: String, w: Write, token: AdmissionToken) {
         if w.args["confirm"] == true && w.kind == "edit" {
             return;
         }
-        let current = |t: &Targets| {
-            t.get(&path)
-                .is_some_and(|t| t.head.id == w.id && t.head.status == Status::Running)
-        };
+        let current = |t: &Targets| t.token(&path) == Some(&token);
         let output = server.update(|d, t, _| {
             if !current(t) {
                 return String::new();
@@ -179,7 +176,7 @@ impl Domain for Reader {
                 "edit" => d.chapters[i] = w.args["text"].as_str().unwrap().into(),
                 _ => (),
             }
-            t.finish(&w.id, Status::Completed);
+            t.finish(&token, Status::Completed);
             String::new()
         });
         if !matches!(w.kind.as_str(), "read" | "summarize") {
@@ -196,7 +193,7 @@ impl Domain for Reader {
                 }
                 d.latest.push_str(part);
                 if tail.is_empty() {
-                    t.finish(&w.id, Status::Completed);
+                    t.finish(&token, Status::Completed);
                     false
                 } else {
                     true
@@ -208,7 +205,14 @@ impl Domain for Reader {
             rest = tail;
         }
     }
-    fn action(&mut self, t: &mut Targets, _: &str, name: &str, args: Value) -> Result<(), Error> {
+    fn action(
+        &mut self,
+        t: &mut Targets,
+        path: &str,
+        name: &str,
+        args: Value,
+    ) -> Result<(), Error> {
+        let token = t.token(path).ok_or(Error::NotAllowed)?.clone();
         let status = match name {
             "cancel" => Status::Cancelled,
             "answer" if self.pending.is_some() => match args["answer"].as_str() {
@@ -223,7 +227,7 @@ impl Domain for Reader {
             _ => return Err(Error::NotAllowed),
         };
         self.pending = None;
-        t.finish(args["expect"].as_str().unwrap(), status);
+        t.finish(&token, status);
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-import { tokens } from "./shape.ts";
+import { type Shape, textPositions, tokens } from "./shape.ts";
 import { utf8 } from "./digest.ts";
 import { type Json, type Dict, type Op, uint, valid } from "./wire.ts";
 export function trim(s: string, n: number) {
@@ -28,6 +28,20 @@ function slot(root: Dict, p: string, add = false) {
 export function get(root: Json, p: string) {
   const { d, k } = slot({ root }, p);
   return d[k];
+}
+// Resolve once against the complete value, never against a partially patched node.
+export async function mapText(
+  shape: Shape,
+  path: string,
+  value: Json,
+  transform: (text: Json) => Promise<Json>,
+) {
+  const positions = textPositions(shape, path, value);
+  if (!positions.length) return value;
+  const ops: Op[] = [];
+  for (const p of positions)
+    ops.push({ op: "set", path: p, value: await transform(get(value, p)) });
+  return patch(value, ops);
 }
 export function patch(doc: Json, ops: Op[]) {
   const root = { root: structuredClone(doc) };

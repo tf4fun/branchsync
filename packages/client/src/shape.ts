@@ -1,4 +1,4 @@
-import { valid } from "./wire.ts";
+import { type Json, valid } from "./wire.ts";
 export interface Spec {
   kind: "object" | "map" | "list" | "value";
   text?: string[];
@@ -9,6 +9,11 @@ export interface Spec {
 export interface Shape {
   id: string;
   nodes: Record<string, Spec>;
+  /** Relative pointers in the node's own fields, for both full and windowed values. */
+  textPositions?(path: string, value: Json): readonly string[];
+}
+export function textPositions(shape: Shape, path: string, value: Json) {
+  return shape.textPositions?.(path, value) ?? spec(shape, path)?.text ?? [];
 }
 export function spec(shape: Shape, path: string) {
   if (Object.hasOwn(shape.nodes, path)) return shape.nodes[path];

@@ -23,7 +23,7 @@ pub trait DomainShape: Send + Sync + 'static {
 pub struct Tree {
     pub instance: String,
     pub rev: u64,
-    pub root: Node,
+    pub root: Arc<Node>,
     pub shape: Arc<dyn DomainShape>,
 }
 pub struct Node {
@@ -32,7 +32,7 @@ pub struct Node {
     pub hash: Hash,
     kind: Kind,
     own: Value,
-    children: BTreeMap<String, Node>,
+    children: BTreeMap<String, Arc<Node>>,
     // One stamp per current segment, without retaining historical text.
     stamps: BTreeMap<String, Vec<u64>>,
 }
@@ -62,6 +62,7 @@ impl Tree {
         tokens(path)?
             .iter()
             .try_fold(&self.root, |node, k| node.children.get(k))
+            .map(Arc::as_ref)
     }
     pub fn segment(
         &self,
@@ -114,13 +115,39 @@ pub enum SegmentError {
 }
 
 impl Node {
+    // Compare the incoming projection in place, without reconstructing the old
+    // document. Shape and text positions are deterministic for a path/value.
+    fn matches(&self, doc: &Value) -> bool {
+        match self.kind {
+            Kind::Value => &self.own == doc,
+            Kind::List => doc.as_array().is_some_and(|items| {
+                items.len() == self.children.len()
+                    && self
+                        .children
+                        .iter()
+                        .all(|(i, n)| n.matches(&items[i.parse::<usize>().unwrap()]))
+            }),
+            Kind::Object | Kind::Map => doc.as_object().is_some_and(|fields| {
+                let own = self.own.as_object().unwrap();
+                fields.len() == own.len() + self.children.len()
+                    && own.iter().all(|(k, v)| fields.get(k) == Some(v))
+                    && self
+                        .children
+                        .iter()
+                        .all(|(k, n)| fields.get(k).is_some_and(|v| n.matches(v)))
+            }),
+        }
+    }
     fn build(
         shape: &dyn DomainShape,
         path: &str,
         mut own: Value,
-        old: Option<&Node>,
+        old: Option<&Arc<Node>>,
         now: u64,
-    ) -> Self {
+    ) -> Arc<Self> {
+        if let Some(previous) = old.filter(|o| o.matches(&own)) {
+            return previous.clone();
+        }
         let kind = shape.kind(path).expect("undeclared domain node");
         let old = old.filter(|o| o.kind == kind);
         let mut children = BTreeMap::new();
@@ -185,18 +212,6 @@ impl Node {
             })
             .map_or(now, |o| o.rev);
         let srev = children.values().fold(rev, |r, n| r.max(n.srev));
-        if let Some(previous) = old.filter(|_| srev < now) {
-            // A node's hash is independent of unrelated commits and window choices.
-            return Self {
-                rev,
-                srev,
-                hash: previous.hash,
-                kind,
-                own,
-                children,
-                stamps,
-            };
-        }
         let mut h = Sha256::new();
         match kind {
             Kind::Value | Kind::Object => {
@@ -220,7 +235,7 @@ impl Node {
                 h.update(n.hash);
             }
         }
-        Self {
+        Arc::new(Self {
             rev,
             srev,
             hash: h.finalize().into(),
@@ -228,7 +243,7 @@ impl Node {
             own,
             children,
             stamps,
-        }
+        })
     }
     fn project(&self, n: Option<usize>) -> Value {
         let mut own = self.own.clone();

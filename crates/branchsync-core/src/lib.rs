@@ -1,11 +1,15 @@
 //! BranchSync v1 state and wire primitives.
 mod hash;
+mod pacing;
 mod patch;
+mod subscriber;
 mod target;
 mod tree;
 pub mod wire;
 pub use hash::*;
+pub use pacing::*;
 pub use patch::*;
+pub use subscriber::*;
 pub use target::*;
 pub use tree::*;
 

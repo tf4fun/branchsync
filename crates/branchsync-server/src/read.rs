@@ -49,9 +49,20 @@ pub fn end(path: String, reason: &'static str) -> Change {
         },
     }
 }
-fn read(tree: &Tree, raw: Option<String>, single: Option<&str>) -> Result<Response, Failure> {
-    let options = parse(tree, raw.as_deref().unwrap_or_default(), single)
-        .ok_or_else(|| fail(Error::Invalid))?;
+fn read(
+    tree: &Tree,
+    raw: Option<String>,
+    single: Option<&str>,
+    policy: ReadPolicy,
+) -> Result<Response, Failure> {
+    let options = parse(
+        tree,
+        raw.as_deref().unwrap_or_default(),
+        single,
+        policy.min_window,
+        policy.require_instance,
+    )
+    .ok_or_else(|| fail(Error::Invalid))?;
     let mut results: Vec<_> = options
         .paths
         .into_iter()
@@ -110,11 +121,11 @@ pub async fn batch<D: Domain>(
     State(s): State<Server<D>>,
     RawQuery(q): RawQuery,
 ) -> Result<Response, Failure> {
-    read(&s.current(), q, None)
+    read(&s.current(), q, None, s.read_policy)
 }
 #[derive(Deserialize)]
 struct SegmentQuery {
-    instance: String,
+    instance: Option<String>,
     at: u64,
 }
 pub async fn single<D: Domain>(
@@ -127,19 +138,33 @@ pub async fn single<D: Domain>(
     if let Some((text, i)) = path.rsplit_once("/segments/")
         && !i.contains('/')
     {
+        if !s.read_policy.segments {
+            return Err(fail(Error::Missing));
+        }
         let bad = || fail(Error::Invalid);
         let i = i.parse().map_err(|_| bad())?;
         let Params(args) = Params::<SegmentQuery>::try_from_uri(&uri).map_err(|_| bad())?;
-        let segment = tree
-            .segment(text, i, &args.instance, args.at)
-            .map_err(|e| {
-                fail(match e {
-                    SegmentError::Stale => Error::Stale,
-                    SegmentError::Future => Error::Invalid,
-                    SegmentError::NotFound => Error::Missing,
-                })
-            })?;
+        let instance = match args.instance.as_deref() {
+            Some(i) => i,
+            None if !s.read_policy.require_instance => &tree.instance,
+            None => return Err(bad()),
+        };
+        let segment = tree.segment(text, i, instance, args.at).map_err(|e| {
+            fail(match e {
+                SegmentError::Stale => Error::Stale,
+                SegmentError::Future => Error::Invalid,
+                SegmentError::NotFound => Error::Missing,
+            })
+        })?;
         return Ok(Json(segment).into_response());
     }
-    read(&tree, uri.query().map(str::to_owned), Some(&path))
+    if !s.read_policy.nodes {
+        return Err(fail(Error::Missing));
+    }
+    read(
+        &tree,
+        uri.query().map(str::to_owned),
+        Some(&path),
+        s.read_policy,
+    )
 }
