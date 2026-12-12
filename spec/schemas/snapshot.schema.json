@@ -1,0 +1,29 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/snapshot.schema.json",
+  "type":"object","additionalProperties":false,
+  "required":["base","at","hash","node"],
+  "properties":{
+    "base":{"anyOf":[{"type":"null"},{"$ref":"#/$defs/rev"}]},
+    "at":{"$ref":"#/$defs/rev"},
+    "hash":{"$ref":"#/$defs/hash"},
+    "node":{"$ref":"#/$defs/node"}
+  },
+  "$defs":{
+    "rev":{"type":"integer","minimum":0,"maximum":9007199254740991},
+    "hash":{"type":"string","pattern":"^[A-Za-z0-9_-]{22}$"},
+    "path":{"type":"string","pattern":"^(?:/(?:[^~/]|~[01])*)*$"},
+    "keys":{"type":"array","uniqueItems":true,"items":{"type":"string"}},
+    "children":{"type":"object","additionalProperties":{"$ref":"#/$defs/node"}},
+    "node":{
+      "type":"object","unevaluatedProperties":false,
+      "oneOf":[
+        {"required":["v"],"properties":{"v":true}},
+        {"required":["same"],"properties":{"same":{"const":true}}},
+        {"required":["o","k","c"],"properties":{"o":{"type":"object"},"k":{"$ref":"#/$defs/keys"},"c":{"$ref":"#/$defs/children"}}},
+        {"required":["m","c"],"properties":{"m":{"$ref":"#/$defs/keys"},"c":{"$ref":"#/$defs/children"}}},
+        {"required":["l","c"],"properties":{"l":{"$ref":"#/$defs/rev"},"c":{"$ref":"#/$defs/children"}}}
+      ]
+    }
+  }
+}

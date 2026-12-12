@@ -1,0 +1,21 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/shape.schema.json",
+  "type":"object","additionalProperties":false,"required":["id","nodes"],
+  "properties":{
+    "id":{"type":"string","minLength":1},
+    "nodes":{
+      "type":"object","minProperties":1,"propertyNames":{"$ref":"snapshot.schema.json#/$defs/path"},
+      "additionalProperties":{
+        "type":"object","required":["kind"],"additionalProperties":false,
+        "properties":{
+          "kind":{"enum":["value","map","list","object"]},
+          "children":{"$ref":"snapshot.schema.json#/$defs/keys"},
+          "text":{"type":"array","uniqueItems":true,"items":{"$ref":"snapshot.schema.json#/$defs/path"}},
+          "schema":{"type":"string"},
+          "readonly":{"type":"boolean"}
+        }
+      }
+    }
+  }
+}

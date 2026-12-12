@@ -1,0 +1,18 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/patch.schema.json",
+  "type":"array","items":{"$ref":"#/$defs/op"},
+  "$defs":{
+    "op":{
+      "type":"object","required":["op","path"],"unevaluatedProperties":false,
+      "properties":{"path":{"$ref":"snapshot.schema.json#/$defs/path"}},
+      "oneOf":[
+        {"properties":{"op":{"const":"set"},"value":true},"required":["value"]},
+        {"properties":{"op":{"const":"remove"}}},
+        {"properties":{"op":{"const":"append"},"text":{"type":"string"}},"required":["text"]},
+        {"properties":{"op":{"const":"append"},"values":{"type":"array"}},"required":["values"]},
+        {"properties":{"op":{"const":"trim"},"count":{"$ref":"snapshot.schema.json#/$defs/rev"}},"required":["count"]}
+      ]
+    }
+  }
+}

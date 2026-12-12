@@ -1,0 +1,12 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/write.schema.json",
+  "type":"object","additionalProperties":false,
+  "required":["id","expect","kind","args"],
+  "properties":{
+    "id":{"$ref":"snapshot.schema.json#/$defs/hash"},
+    "expect":{"$ref":"snapshot.schema.json#/$defs/hash"},
+    "kind":{"type":"string","minLength":1},
+    "args":true
+  }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "branchsync-demo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+branchsync-core.workspace = true
+branchsync-server.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+futures.workspace = true
+tower.workspace = true

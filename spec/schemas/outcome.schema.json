@@ -1,0 +1,23 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/outcome.schema.json",
+  "type":"object","required":["outcome"],"unevaluatedProperties":false,
+  "oneOf":[
+    {"properties":{"outcome":{"enum":["open","superseded"]}}},
+    {"properties":{"outcome":{"const":"unknown"},"reason":{"enum":["restarted","released","expired"]}},"required":["reason"]},
+    {"properties":{"outcome":{"const":"admitted"},"record":{"$ref":"#/$defs/record"}},"required":["record"]}
+  ],
+  "$defs":{
+    "record":{
+      "type":"object","additionalProperties":false,"required":["id","after","kind","rev","status"],
+      "properties":{
+        "id":{"$ref":"snapshot.schema.json#/$defs/hash"},
+        "after":{"anyOf":[{"type":"null"},{"$ref":"snapshot.schema.json#/$defs/hash"}]},
+        "kind":{"type":"string","minLength":1},
+        "rev":{"$ref":"snapshot.schema.json#/$defs/rev"},
+        "status":{"enum":["running","completed","failed","cancelled"]},
+        "error":{"type":"object","required":["code"],"properties":{"code":{"type":"string"}}}
+      }
+    }
+  }
+}

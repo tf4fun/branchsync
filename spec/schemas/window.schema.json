@@ -1,0 +1,12 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/window.schema.json",
+  "type":"object","additionalProperties":false,
+  "required":["before","length","offset","text"],
+  "properties":{
+    "before":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},
+    "length":{"$ref":"snapshot.schema.json#/$defs/rev"},
+    "offset":{"$ref":"snapshot.schema.json#/$defs/rev"},
+    "text":{"type":"string"}
+  }
+}

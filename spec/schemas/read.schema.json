@@ -1,0 +1,24 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/read.schema.json",
+  "type":"object","unevaluatedProperties":false,
+  "oneOf":[
+    {"required":["before","segment"],"properties":{"before":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"segment":{"type":"string"}}},
+    {
+      "required":["instance","rev"],
+      "properties":{"instance":{"$ref":"snapshot.schema.json#/$defs/hash"},"rev":{"$ref":"snapshot.schema.json#/$defs/rev"}},
+      "oneOf":[
+        {"required":["results"],"properties":{"results":{"type":"array","items":{"oneOf":[
+          {"$ref":"#/$defs/change"},
+          {"$ref":"#/$defs/same","required":["path"],"properties":{"path":{"$ref":"snapshot.schema.json#/$defs/path"}},"unevaluatedProperties":false}
+        ]}}}},
+        {"required":["change"],"properties":{"change":{"$ref":"#/$defs/change"}}},
+        {"$ref":"#/$defs/same"}
+      ]
+    }
+  ],
+  "$defs":{
+    "change":{"$ref":"event.schema.json#/$defs/change","not":{"required":["ops"]}},
+    "same":{"type":"object","required":["at","hash","unchanged"],"properties":{"at":{"$ref":"snapshot.schema.json#/$defs/rev"},"hash":{"$ref":"snapshot.schema.json#/$defs/hash"},"unchanged":{"const":true}}}
+  }
+}

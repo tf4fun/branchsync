@@ -1,0 +1,15 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "$id":"https://branchsync.example/v1/limits.schema.json",
+  "type":"object","additionalProperties":false,
+  "required":["segmentBytes","maxEvent","checkMs","quietMs","heartbeatMs","outcomeDepth","profile"],
+  "properties":{
+    "segmentBytes":{"const":4096},
+    "maxEvent":{"$ref":"snapshot.schema.json#/$defs/rev","minimum":512},
+    "checkMs":{"$ref":"snapshot.schema.json#/$defs/rev","minimum":1},
+    "quietMs":{"$ref":"snapshot.schema.json#/$defs/rev","minimum":1},
+    "heartbeatMs":{"$ref":"snapshot.schema.json#/$defs/rev","minimum":1},
+    "outcomeDepth":{"const":64},
+    "profile":{"enum":["strict","stream","version"]}
+  }
+}

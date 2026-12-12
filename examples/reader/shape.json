@@ -1,0 +1,21 @@
+{
+  "id": "reader.v1",
+  "nodes": {
+    "": {"kind":"object","children":["books","views"]},
+    "/books": {"kind":"map"},
+    "/books/{book}": {"kind":"object","children":["op","ops","chapters","progress","requests"]},
+    "/books/{book}/op": {"kind":"value"},
+    "/books/{book}/ops": {"kind":"list"},
+    "/books/{book}/ops/{index}": {"kind":"value"},
+    "/books/{book}/chapters": {"kind":"list"},
+    "/books/{book}/chapters/{index}": {"kind":"value","text":["/body"]},
+    "/books/{book}/progress": {"kind":"value"},
+    "/books/{book}/requests": {"kind":"list"},
+    "/books/{book}/requests/{index}": {"kind":"value"},
+    "/views": {"kind":"map"},
+    "/views/{book}": {"kind":"object","children":["latest","status","interaction"],"readonly":true},
+    "/views/{book}/latest": {"kind":"value","text":["/text"],"readonly":true},
+    "/views/{book}/status": {"kind":"value","readonly":true},
+    "/views/{book}/interaction": {"kind":"value","readonly":true}
+  }
+}

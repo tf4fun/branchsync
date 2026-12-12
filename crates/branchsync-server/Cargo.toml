@@ -1,0 +1,13 @@
+[package]
+name = "branchsync-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+branchsync-core.workspace = true
+axum.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
