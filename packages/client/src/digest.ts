@@ -1,0 +1,45 @@
+import { valid, type Json } from "./wire.ts";
+export const utf8 = new TextEncoder();
+export function jcs(v: Json): string {
+  if (Array.isArray(v)) return "[" + v.map(jcs).join(",") + "]";
+  if (v !== null && typeof v === "object")
+    return (
+      "{" +
+      Object.keys(v)
+        .sort()
+        .map((k) => jcs(k) + ":" + jcs(v[k]))
+        .join(",") +
+      "}"
+    );
+  if (typeof v === "number") valid(Number.isFinite(v));
+  if (typeof v === "string") valid(v.isWellFormed());
+  return JSON.stringify(v);
+}
+export function b64(b: Uint8Array) {
+  return btoa(String.fromCharCode(...b))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
+}
+export function un64(s: string) {
+  valid(typeof s === "string" && s.length === 43);
+  const b = Uint8Array.from(
+    atob(s.replaceAll("-", "+").replaceAll("_", "/")),
+    (c) => c.charCodeAt(0),
+  );
+  valid(b64(b) === s);
+  return b;
+}
+export function wireHash(b: Uint8Array) {
+  return b64(b.subarray(0, 16));
+}
+export async function sha(...parts: (string | Uint8Array)[]) {
+  const bytes = parts.map((x) => (typeof x === "string" ? utf8.encode(x) : x));
+  const data = new Uint8Array(bytes.reduce((n, b) => n + b.length, 0));
+  let i = 0;
+  for (const b of bytes) {
+    data.set(b, i);
+    i += b.length;
+  }
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+}

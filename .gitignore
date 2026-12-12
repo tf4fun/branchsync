@@ -2,5 +2,6 @@ target/
 node_modules/
 dist/
 c/build/
+c/host/verify
 *.o
 .DS_Store

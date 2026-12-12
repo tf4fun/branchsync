@@ -58,12 +58,89 @@ Clear cached conditions when changing representation. Page text with
 
 See [wire schemas](spec/schemas) and the [design proposal](spec/design-proposal.md).
 
-## Verification
+## TypeScript client
+
+[`@branchsync/client`](packages/client/src/index.ts) is dependency-free ESM
+TypeScript. Use Node 24 or a browser build with Fetch, Web Crypto and UTF-8
+encoders. For example, from the repository root with the demo running:
+
+```ts
+import { Replica } from "./packages/client/src/index.ts";
+import shape from "./examples/reader/shape.json" with { type: "json" };
+
+const base = "http://127.0.0.1:8080/bs/v1";
+const path = "/views/B/latest";
+const replica = new Replica(shape, "stream");
+for await (const event of replica.follow(base, {
+  follow: [path], window: { [path]: 128 }, maxEvent: 8192, checkMs: 500,
+})) {
+  const held = replica.paths.get(path);
+  console.log(event.rev, held?.appliedVersion, held?.verifiedVersion, held?.doc);
+}
+```
+
+`strict` (default) installs events atomically. `stream` invalidates a damaged
+path and can display applied text before verification. Treat a delta as
+confirmed only when `verifiedVersion === appliedVersion`. `follow` reconnects
+with verified bases, retries up to three consecutive failures and throws
+`Overflow` when the subscription must be resized. Pass an `AbortSignal` as
+the third argument to stop. `read`, `segment`, `write`, `action` and `resolve`
+use the same base URL; preserve the original `{id, expect, instance, at}` for
+lost write replies.
+
+## C99 device profile
+
+The [C API](c/include/branchsync.h) accepts one byte per `bs_feed` call. Use
+one static `bs_client_t` per connection. Call `bs_init` before feeding and
+`bs_finish` at EOF. On failure discard provisional display data and request
+a fresh snapshot. `overflow` ends the stream without advancing versions.
+`versions[0..2]` track the primary text, operation head and status. The Reader
+decoder supports one windowed `/views/B/latest` or `/books/B/chapters/N`,
+plus `/books/B/op` and `/views/B/status`. It streams the fixed wire order
+directly into SHA-256 and a 2048-byte UTF-8 display ring. Rolling windows
+use the last four segment boundaries; use a small window (e.g. 128 or 256)
+for continuous updates. Snapshot size is independent of ring capacity.
 
 ```sh
+make -C c
+curl -fsSN "$base/stream?follow=/views/B/latest&window=/views/B/latest:128&profile=stream&maxEvent=8192" \
+  | head -n 2 | c/host/verify
+```
+
+Host verification enforces the ESP32-C3 protocol budget: static + heap
+≤ 6144 B, incremental stack ≤ 2048 B, total ≤ 8192 B. The linker traps
+`malloc`, `calloc` and `realloc` in protocol objects. `stackBoundBytes` sums
+GCC frame sizes along the longest protocol call path. This is a host build
+bound; transport, libc, RTOS and device drivers are outside the protocol.
+For board replay with ESP-IDF installed, use the same trace on stdin:
+
+```sh
+cd c/esp-idf
+idf.py set-target esp32c3
+idf.py build flash monitor
+```
+
+The entry point checks static size at compile time. The default is the
+portable SHA-256 implementation; `idf.py -DBS_MBEDTLS=ON build` selects
+the optional ESP-IDF 5 / mbedTLS 3 software adapter.
+
+## Verification
+
+From the repository root (Rust 2024, Node 24, GNU make, GCC 14, uv):
+
+```sh
+set -e
 cargo test --workspace
-cargo clippy --workspace --all-targets
-# Optional real TCP + JSON Schema 2020-12 smoke test
 cargo build -p branchsync-demo
+(cd packages/client && node --test)
+make -C c test
+node conformance/e2e.mjs
 uv run --with jsonschema conformance/smoke.py
 ```
+
+`node conformance/e2e.mjs` also works standalone: it builds the host verifier,
+builds the demo binary if absent and starts temporary loopback servers.
+S1–S7 cover local follow, equal full/window/device hashes, recovery, racing
+CAS, running actions, conditional reads across restart and a 1 MiB escaped
+snapshot plus overflow. The TS suite runs all 47 hash and 20 outcome cases;
+`make -C c test` feeds the same 32 text/window and 20 outcome cases to C.
